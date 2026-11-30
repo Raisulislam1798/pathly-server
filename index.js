@@ -159,15 +159,16 @@ export const auth = betterAuth({
   databaseHooks: {
     user: {
       create: {
-        before: async (ctx) => {
-          const data = ctx.data || ctx.body || ctx.input || ctx || {};
-          const role = data.role || 'seeker';
+        before: async (user, context) => {
+          // Get raw sign-up input from context.body (before parseUserInput processes it)
+          const rawBody = context?.body || {};
+          const role = rawBody.role || 'seeker';
           
           if (role === 'admin') {
             throw new Error('Admin role cannot be created via sign-up');
           }
           
-          if (role === 'recruiter' && !data.companyName) {
+          if (role === 'recruiter' && !rawBody.companyName) {
             throw new Error('Company name is required for recruiters');
           }
           
@@ -340,7 +341,121 @@ const verifyRole = (...roles) => asyncHandler(async (req, res, next) => {
 });
 
 // ===== 5. PUBLIC ROUTES (jobs, filters, plans) =====
-// Will be implemented in Phase 4
+// GET /jobs - List approved jobs with search, filters, pagination
+app.get('/jobs', asyncHandler(async (req, res) => {
+  const { search, remote, type, category, company, sort = 'recent', page = 1, limit = 10 } = req.query;
+  
+  const query = { status: 'approved' };
+  
+  if (search) {
+    const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    query.$or = [
+      { title: { $regex: escapedSearch, $options: 'i' } },
+      { 'company.name': { $regex: escapedSearch, $options: 'i' } },
+      { skills: { $regex: escapedSearch, $options: 'i' } }
+    ];
+  }
+  
+  if (remote === 'true') query.isRemote = true;
+  if (type) query.type = type;
+  if (category) query.category = category;
+  if (company) query['company.name'] = company;
+  
+  const pageNum = Math.max(1, parseInt(page));
+  const limitNum = Math.min(50, Math.max(1, parseInt(limit)));
+  const { skip } = paginate(query, pageNum, limitNum);
+  
+  let sortObj = { createdAt: -1 };
+  if (sort === 'salary') sortObj = { salaryMax: -1 };
+  
+  const [items, total] = await Promise.all([
+    db.collection(jobsCol).find(query).sort(sortObj).skip(skip).limit(limitNum).toArray(),
+    db.collection(jobsCol).countDocuments(query)
+  ]);
+  
+  res.json({
+    items: items.map(job => ({
+      ...job,
+      id: job._id.toString(),
+      recruiterId: job.recruiterId.toString()
+    })),
+    total,
+    page: pageNum,
+    pages: Math.ceil(total / limitNum)
+  });
+}));
+
+// GET /jobs/filters - Get filter options with counts
+app.get('/jobs/filters', asyncHandler(async (req, res) => {
+  const baseQuery = { status: 'approved' };
+  
+  const [categories, companies, types] = await Promise.all([
+    db.collection(jobsCol).aggregate([
+      { $match: baseQuery },
+      { $group: { _id: '$category', count: { $sum: 1 } } },
+      { $sort: { count: -1 } }
+    ]).toArray(),
+    db.collection(jobsCol).aggregate([
+      { $match: baseQuery },
+      { $group: { _id: '$company.name', count: { $sum: 1 } } },
+      { $sort: { count: -1 } },
+      { $limit: 20 }
+    ]).toArray(),
+    db.collection(jobsCol).aggregate([
+      { $match: baseQuery },
+      { $group: { _id: '$type', count: { $sum: 1 } } },
+      { $sort: { count: -1 } }
+    ]).toArray()
+  ]);
+  
+  res.json({
+    categories: categories.map(c => ({ value: c._id, count: c.count })),
+    companies: companies.map(c => ({ value: c._id, count: c.count })),
+    types: types.map(t => ({ value: t._id, count: t.count }))
+  });
+}));
+
+// GET /jobs/:id - Get job details (approved or closed)
+app.get('/jobs/:id', asyncHandler(async (req, res) => {
+  const objectId = toObjectId(req.params.id);
+  if (!objectId) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
+  
+  const job = await db.collection(jobsCol).findOne({ 
+    _id: objectId, 
+    status: { $in: ['approved', 'closed'] } 
+  });
+  
+  if (!job) return res.status(404).json({ error: 'Job not found', code: 'NOT_FOUND' });
+  
+  // Get similar jobs (same category, max 3, excluding current)
+  const similar = await db.collection(jobsCol).find({
+    _id: { $ne: objectId },
+    category: job.category,
+    status: 'approved'
+  }).limit(3).toArray();
+  
+  res.json({
+    ...job,
+    id: job._id.toString(),
+    recruiterId: job.recruiterId.toString(),
+    similar: similar.map(s => ({
+      ...s,
+      id: s._id.toString(),
+      recruiterId: s.recruiterId.toString()
+    }))
+  });
+}));
+
+// GET /plans - Get available plans
+app.get('/plans', (req, res) => {
+  res.json({
+    plans: [
+      { id: 'basic', name: 'Basic', price: PLANS.basic.price, limits: { recruiter: PLANS.basic.recruiterLimit, seeker: PLANS.basic.seekerLimit }, features: ['Post up to 5 jobs/month', 'Apply to up to 6 jobs/month', 'Basic support'] },
+      { id: 'pro', name: 'Pro', price: PLANS.pro.price, limits: { recruiter: PLANS.pro.recruiterLimit, seeker: PLANS.pro.seekerLimit }, features: ['Post up to 10 jobs/month', 'Apply to up to 12 jobs/month', 'Priority support', 'Advanced analytics'], popular: true },
+      { id: 'ultra', name: 'Ultra Pro', price: PLANS.ultra.price, limits: { recruiter: PLANS.ultra.recruiterLimit, seeker: PLANS.ultra.seekerLimit }, features: ['Post up to 20 jobs/month', 'Apply to up to 24 jobs/month', '24/7 support', 'Advanced analytics', 'Custom branding'] }
+    ]
+  });
+});
 
 // ===== 6. RECRUITER ROUTES =====
 // Will be implemented in Phase 5
@@ -355,7 +470,856 @@ const verifyRole = (...roles) => asyncHandler(async (req, res, next) => {
 // Will be implemented in Phase 8
 
 // ===== 10. SEED DATA =====
-// Will be implemented in Phase 4
+async function seedDatabase() {
+  const shouldReset = process.env.SEED === 'reset';
+  
+  // Check if already seeded
+  const userCount = await db.collection(usersCol).countDocuments();
+  if (userCount > 0 && !shouldReset) {
+    console.log('✅ Database already seeded, skipping...');
+    return;
+  }
+  
+  if (shouldReset) {
+    console.log('🔄 Resetting database...');
+    await db.collection(jobsCol).deleteMany({});
+    await db.collection(applicationsCol).deleteMany({});
+    await db.collection(savedJobsCol).deleteMany({});
+    await db.collection(paymentsCol).deleteMany({});
+    await db.collection(usersCol).deleteMany({});
+    await db.collection('session').deleteMany({});
+    await db.collection('account').deleteMany({});
+  }
+  
+  console.log('🌱 Seeding database...');
+  
+  const now = new Date();
+  const monthStart = startOfMonth();
+  const monthEnd = endOfMonth();
+  const fifteenDaysLater = new Date(now.getTime() + 15 * 24 * 60 * 60 * 1000);
+  const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+  
+  // Helper to create users via Better Auth
+  const createUser = async (email, password, name, role, companyName, plan = 'free', planExpiresAt = null) => {
+    try {
+      const result = await auth.api.signUpEmail({
+        body: { name, email, password, role, companyName },
+        asResponse: true
+      });
+      
+      if (result.status !== 200) {
+        const errorData = await result.json();
+        throw new Error(`Failed to create user ${email}: ${errorData.message || JSON.stringify(errorData)}`);
+      }
+      
+      const data = await result.json();
+      const userId = data.user.id;
+      
+      // Update plan and planExpiresAt
+      const updateData = { plan };
+      if (planExpiresAt) updateData.planExpiresAt = planExpiresAt;
+      await db.collection(usersCol).updateOne({ _id: new ObjectId(userId) }, { $set: updateData });
+      
+      return userId;
+    } catch (error) {
+      if (error.message.includes('USER_ALREADY_EXISTS') || error.message.includes('already exists')) {
+        // User exists, get their ID
+        const existing = await db.collection(usersCol).findOne({ email });
+        if (existing) return existing._id.toString();
+      }
+      throw error;
+    }
+  };
+  
+  // Create demo users
+  console.log('👥 Creating demo users...');
+  
+  // Admin
+  const adminId = await createUser('admin@pathly.com', 'Admin@123', 'Admin User', 'seeker', null, 'free');
+  await db.collection(usersCol).updateOne({ _id: new ObjectId(adminId) }, { $set: { role: 'admin' } });
+  
+  // Recruiters
+  const alexId = await createUser('alex@techflow.com', 'Recruiter@123', 'Alex Morgan', 'recruiter', 'TechFlow Systems', 'pro', fifteenDaysLater);
+  const saraId = await createUser('sara@fingrid.com', 'Recruiter@123', 'Sara Khan', 'recruiter', 'FinGrid Solutions', 'basic', fifteenDaysLater);
+  const ninaId = await createUser('nina@cloudscale.ai', 'Recruiter@123', 'Nina Patel', 'recruiter', 'CloudScale AI', 'ultra', fifteenDaysLater);
+  const davidId = await createUser('david@healthai.com', 'Recruiter@123', 'David Lee', 'recruiter', 'HealthAI Corp', 'free'); // Free, 2 jobs this month
+  
+  // Seekers
+  const julianneId = await createUser('julianne@example.com', 'Seeker@123', 'Julianne Moore', 'seeker', null, 'pro', fifteenDaysLater);
+  const robertId = await createUser('robert@example.com', 'Seeker@123', 'Robert Downey', 'seeker', null, 'basic', fifteenDaysLater);
+  const emmaId = await createUser('emma@example.com', 'Seeker@123', 'Emma Stone', 'seeker', null, 'free'); // Free, 3 applications this month
+  const chrisId = await createUser('chris@example.com', 'Seeker@123', 'Chris Pratt', 'seeker', null, 'ultra', fifteenDaysLater);
+  
+  console.log('✅ Users created');
+  
+  // Create jobs (16 jobs as per spec)
+  console.log('💼 Creating jobs...');
+  
+  const jobs = [
+    {
+      title: 'Senior Product Designer',
+      company: { name: 'TechFlow Systems', industry: 'Technology', website: 'https://techflow.com', about: 'TechFlow Systems builds innovative SaaS solutions for modern businesses.', size: '51-200' },
+      category: 'Design',
+      type: 'Full-time',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 90000,
+      salaryMax: 130000,
+      currency: 'USD',
+      experience: 'Senior (5+ years)',
+      description: 'We are looking for a Senior Product Designer to join our growing design team. You will lead the design of our core product, working closely with product managers and engineers to create intuitive, beautiful user experiences. This role involves end-to-end design ownership from research and ideation to high-fidelity prototypes and design systems.\n\nYou will be responsible for conducting user research, creating wireframes and prototypes, and ensuring design consistency across our platform. The ideal candidate has a strong portfolio demonstrating complex B2B SaaS design experience and a deep understanding of user-centered design principles.',
+      responsibilities: [
+        'Lead end-to-end design process for key product features',
+        'Conduct user research and usability testing',
+        'Create and maintain design system components',
+        'Collaborate with PMs and engineers on product strategy',
+        'Mentor junior designers and establish design best practices',
+        'Present design decisions to stakeholders and leadership'
+      ],
+      skills: ['Figma', 'Design Systems', 'User Research', 'Prototyping', 'UI/UX', 'Accessibility'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'remote', label: 'Fully Remote' },
+        { icon: 'learning', label: 'Learning Budget' },
+        { icon: 'pto', label: 'Unlimited PTO' }
+      ],
+      deadline: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
+      status: 'approved',
+      recruiterId: new ObjectId(alexId),
+      createdAt: new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Full Stack Engineer (Next.js)',
+      company: { name: 'TechFlow Systems', industry: 'Technology', website: 'https://techflow.com', about: 'TechFlow Systems builds innovative SaaS solutions for modern businesses.', size: '51-200' },
+      category: 'Engineering',
+      type: 'Full-time',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 85000,
+      salaryMax: 120000,
+      currency: 'USD',
+      experience: 'Mid-Senior (3+ years)',
+      description: 'Join our engineering team to build scalable web applications using Next.js, React, and Node.js. You will work on our core platform, implementing new features, optimizing performance, and ensuring code quality through testing and code reviews. We value clean code, modern practices, and continuous learning.\n\nThe ideal candidate has strong experience with React/Next.js, TypeScript, and backend development with Node.js. Experience with databases (PostgreSQL, MongoDB) and cloud platforms (AWS, Vercel) is a plus.',
+      responsibilities: [
+        'Develop and maintain web applications using Next.js and React',
+        'Build and optimize RESTful APIs and GraphQL endpoints',
+        'Write clean, tested, and documented code',
+        'Participate in code reviews and architectural discussions',
+        'Collaborate with designers to implement pixel-perfect UIs',
+        'Monitor and improve application performance'
+      ],
+      skills: ['Next.js', 'React', 'TypeScript', 'Node.js', 'PostgreSQL', 'Tailwind CSS'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'remote', label: 'Fully Remote' },
+        { icon: 'equity', label: 'Stock Options' },
+        { icon: 'learning', label: 'Learning Budget' }
+      ],
+      deadline: new Date(now.getTime() + 25 * 24 * 60 * 60 * 1000),
+      status: 'approved',
+      recruiterId: new ObjectId(alexId),
+      createdAt: new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Data Analyst',
+      company: { name: 'FinGrid Solutions', industry: 'FinTech', website: 'https://fingrid.com', about: 'FinGrid Solutions provides advanced financial analytics and reporting tools for enterprises.', size: '201-500' },
+      category: 'Data',
+      type: 'Full-time',
+      location: 'Dhaka, Bangladesh',
+      isRemote: false,
+      salaryMin: 55000,
+      salaryMax: 80000,
+      currency: 'USD',
+      experience: 'Mid (2-4 years)',
+      description: 'We are seeking a Data Analyst to join our analytics team. You will be responsible for collecting, processing, and analyzing large datasets to provide actionable insights for our clients. You will work with financial data, build dashboards, and collaborate with data scientists and engineers.\n\nThe role requires strong SQL skills, experience with visualization tools (Tableau, Power BI, or similar), and the ability to communicate complex findings to non-technical stakeholders. FinTech experience is a plus.',
+      responsibilities: [
+        'Collect, clean, and analyze financial datasets',
+        'Build and maintain interactive dashboards and reports',
+        'Collaborate with data scientists on predictive models',
+        'Present findings to clients and internal stakeholders',
+        'Develop automated data pipelines and workflows',
+        'Ensure data quality and accuracy across all sources'
+      ],
+      skills: ['SQL', 'Python', 'Tableau', 'Power BI', 'Excel', 'Statistics'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'learning', label: 'Learning Budget' },
+        { icon: 'pto', label: 'Generous PTO' },
+        { icon: 'flexible', label: 'Hybrid Work' }
+      ],
+      deadline: new Date(now.getTime() + 20 * 24 * 60 * 60 * 1000),
+      status: 'approved',
+      recruiterId: new ObjectId(saraId),
+      createdAt: new Date(now.getTime() - 12 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 12 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Backend Engineer (Node.js)',
+      company: { name: 'FinGrid Solutions', industry: 'FinTech', website: 'https://fingrid.com', about: 'FinGrid Solutions provides advanced financial analytics and reporting tools for enterprises.', size: '201-500' },
+      category: 'Engineering',
+      type: 'Full-time',
+      location: 'London, UK',
+      isRemote: false,
+      salaryMin: 95000,
+      salaryMax: 135000,
+      currency: 'USD',
+      experience: 'Senior (5+ years)',
+      description: 'We are looking for a Backend Engineer to design and build robust, scalable APIs and services for our financial analytics platform. You will work on high-performance systems handling millions of transactions, ensuring reliability, security, and compliance with financial regulations.\n\nExperience with Node.js, TypeScript, PostgreSQL, and cloud infrastructure (AWS/GCP) is required. Knowledge of financial systems, message queues, and microservices architecture is highly valued.',
+      responsibilities: [
+        'Design and implement scalable backend services and APIs',
+        'Optimize database queries and ensure data integrity',
+        'Implement security best practices and compliance measures',
+        'Build monitoring, logging, and alerting systems',
+        'Collaborate with frontend and data teams on integrations',
+        'Participate in on-call rotation for critical systems'
+      ],
+      skills: ['Node.js', 'TypeScript', 'PostgreSQL', 'Redis', 'AWS', 'Docker', 'Kubernetes'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'equity', label: 'Stock Options' },
+        { icon: 'learning', label: 'Learning Budget' },
+        { icon: 'pto', label: 'Unlimited PTO' }
+      ],
+      deadline: new Date(now.getTime() + 35 * 24 * 60 * 60 * 1000),
+      status: 'approved',
+      recruiterId: new ObjectId(saraId),
+      createdAt: new Date(now.getTime() - 15 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 15 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Machine Learning Engineer',
+      company: { name: 'CloudScale AI', industry: 'Artificial Intelligence', website: 'https://cloudscale.ai', about: 'CloudScale AI develops cutting-edge machine learning solutions for enterprise clients.', size: '51-200' },
+      category: 'Data',
+      type: 'Full-time',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 120000,
+      salaryMax: 170000,
+      currency: 'USD',
+      experience: 'Senior (5+ years)',
+      description: 'Join our ML team to build and deploy production machine learning models at scale. You will work on NLP, computer vision, and predictive analytics projects for diverse enterprise clients. We use modern MLOps practices with Kubernetes, Kubeflow, and cloud-native tooling.\n\nThe ideal candidate has deep experience with PyTorch/TensorFlow, model deployment, feature engineering, and ML pipeline automation. Publications or open-source contributions are a plus.',
+      responsibilities: [
+        'Design, train, and optimize ML models for production',
+        'Build and maintain ML pipelines and feature stores',
+        'Implement MLOps best practices (CI/CD, monitoring, versioning)',
+        'Collaborate with data engineers on data infrastructure',
+        'Research and prototype new ML techniques',
+        'Mentor junior ML engineers and data scientists'
+      ],
+      skills: ['PyTorch', 'TensorFlow', 'Python', 'Kubernetes', 'MLOps', 'NLP', 'Computer Vision'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'remote', label: 'Fully Remote' },
+        { icon: 'equity', label: 'Stock Options' },
+        { icon: 'learning', label: 'Conference Budget' }
+      ],
+      deadline: new Date(now.getTime() + 40 * 24 * 60 * 60 * 1000),
+      status: 'approved',
+      recruiterId: new ObjectId(ninaId),
+      createdAt: new Date(now.getTime() - 18 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 18 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'DevOps Engineer',
+      company: { name: 'CloudScale AI', industry: 'Artificial Intelligence', website: 'https://cloudscale.ai', about: 'CloudScale AI develops cutting-edge machine learning solutions for enterprise clients.', size: '51-200' },
+      category: 'Engineering',
+      type: 'Contract',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 80000,
+      salaryMax: 110000,
+      currency: 'USD',
+      experience: 'Mid-Senior (3+ years)',
+      description: 'We need a DevOps Engineer to manage and improve our cloud infrastructure and CI/CD pipelines. You will work with Kubernetes, Terraform, and AWS/GCP to ensure high availability, scalability, and security of our ML platform. This is a 6-month contract with potential for extension.\n\nExperience with infrastructure as code, container orchestration, and monitoring stacks (Prometheus, Grafana) is required. Familiarity with ML workloads (GPU scheduling, model serving) is a bonus.',
+      responsibilities: [
+        'Manage and optimize Kubernetes clusters on AWS/GCP',
+        'Build and maintain CI/CD pipelines for ML and web services',
+        'Implement infrastructure as code with Terraform',
+        'Set up monitoring, logging, and alerting',
+        'Optimize cloud costs and resource utilization',
+        'Ensure security compliance and access control'
+      ],
+      skills: ['Kubernetes', 'Terraform', 'AWS', 'GCP', 'Docker', 'Prometheus', 'Grafana', 'CI/CD'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'remote', label: 'Fully Remote' },
+        { icon: 'learning', label: 'Learning Budget' }
+      ],
+      deadline: new Date(now.getTime() + 15 * 24 * 60 * 60 * 1000),
+      status: 'approved',
+      recruiterId: new ObjectId(ninaId),
+      createdAt: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Clinical Data Scientist',
+      company: { name: 'HealthAI Corp', industry: 'HealthTech', website: 'https://healthai.com', about: 'HealthAI Corp applies AI to improve healthcare outcomes and clinical decision-making.', size: '51-200' },
+      category: 'Data',
+      type: 'Full-time',
+      location: 'Boston, MA',
+      isRemote: false,
+      salaryMin: 100000,
+      salaryMax: 140000,
+      currency: 'USD',
+      experience: 'Senior (5+ years)',
+      description: 'We are looking for a Clinical Data Scientist to work on real-world evidence studies and clinical trial analytics. You will analyze electronic health records, claims data, and genomic data to generate insights for pharmaceutical and healthcare partners. This role requires domain knowledge in healthcare and experience with regulatory requirements (HIPAA, FDA).\n\nYou will collaborate with clinicians, biostatisticians, and engineers to design studies, build analytical datasets, and develop predictive models for patient outcomes.',
+      responsibilities: [
+        'Analyze clinical and real-world healthcare data',
+        'Design and execute observational studies',
+        'Build predictive models for patient outcomes',
+        'Ensure compliance with HIPAA and research ethics',
+        'Collaborate with clinical and regulatory teams',
+        'Publish findings in peer-reviewed journals and conferences'
+      ],
+      skills: ['Python', 'R', 'SQL', 'SAS', 'Clinical Trials', 'HIPAA', 'Statistics', 'Machine Learning'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'learning', label: 'Conference Budget' },
+        { icon: 'pto', label: 'Generous PTO' }
+      ],
+      deadline: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
+      status: 'approved',
+      recruiterId: new ObjectId(davidId),
+      createdAt: new Date(now.getTime() - 22 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 22 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Product Manager',
+      company: { name: 'HealthAI Corp', industry: 'HealthTech', website: 'https://healthai.com', about: 'HealthAI Corp applies AI to improve healthcare outcomes and clinical decision-making.', size: '51-200' },
+      category: 'Product',
+      type: 'Full-time',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 105000,
+      salaryMax: 145000,
+      currency: 'USD',
+      experience: 'Senior (5+ years)',
+      description: 'We are seeking a Product Manager to lead the development of our clinical AI products. You will define product strategy, work with cross-functional teams (engineering, clinical, design, sales), and drive the roadmap from ideation to launch. Experience in HealthTech, SaaS, and AI/ML products is required.\n\nYou will be the voice of the customer, conducting user research, analyzing market trends, and making data-driven product decisions. Strong communication and stakeholder management skills are essential.',
+      responsibilities: [
+        'Define and execute product strategy for clinical AI products',
+        'Conduct user research and competitive analysis',
+        'Prioritize features and manage product roadmap',
+        'Collaborate with engineering, design, and clinical teams',
+        'Define and track key product metrics (KPIs, OKRs)',
+        'Work with sales and marketing on go-to-market strategy'
+      ],
+      skills: ['Product Strategy', 'HealthTech', 'AI/ML', 'Agile', 'User Research', 'Data Analysis', 'Roadmapping'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'remote', label: 'Fully Remote' },
+        { icon: 'equity', label: 'Stock Options' },
+        { icon: 'learning', label: 'Learning Budget' }
+      ],
+      deadline: new Date(now.getTime() + 28 * 24 * 60 * 60 * 1000),
+      status: 'approved',
+      recruiterId: new ObjectId(davidId),
+      createdAt: new Date(now.getTime() - 25 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 25 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'UI/UX Design Intern',
+      company: { name: 'TechFlow Systems', industry: 'Technology', website: 'https://techflow.com', about: 'TechFlow Systems builds innovative SaaS solutions for modern businesses.', size: '51-200' },
+      category: 'Design',
+      type: 'Internship',
+      location: 'Dhaka, Bangladesh',
+      isRemote: false,
+      salaryMin: 6000,
+      salaryMax: 9000,
+      currency: 'USD',
+      experience: 'Entry (0-1 years)',
+      description: 'We are offering a UI/UX Design Internship for students and recent graduates passionate about product design. You will work alongside senior designers on real projects, learning the end-to-end design process from research to handoff. This is a 3-month paid internship with potential for full-time conversion.\n\nYou will assist with user research, wireframing, prototyping, and design system maintenance. Mentorship and portfolio review sessions are included.',
+      responsibilities: [
+        'Assist with user research and usability testing',
+        'Create wireframes, mockups, and prototypes in Figma',
+        'Support design system component development',
+        'Collaborate with designers and engineers on handoff',
+        'Participate in design critiques and reviews',
+        'Document design decisions and specifications'
+      ],
+      skills: ['Figma', 'Wireframing', 'Prototyping', 'User Research', 'Design Systems', 'HTML/CSS'],
+      benefits: [
+        { icon: 'learning', label: 'Mentorship Program' },
+        { icon: 'flexible', label: 'Flexible Schedule' },
+        { icon: 'health', label: 'Health Insurance' }
+      ],
+      deadline: new Date(now.getTime() + 10 * 24 * 60 * 60 * 1000),
+      status: 'approved',
+      recruiterId: new ObjectId(alexId),
+      createdAt: new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Digital Marketing Manager',
+      company: { name: 'FinGrid Solutions', industry: 'FinTech', website: 'https://fingrid.com', about: 'FinGrid Solutions provides advanced financial analytics and reporting tools for enterprises.', size: '201-500' },
+      category: 'Marketing',
+      type: 'Part-time',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 30000,
+      salaryMax: 45000,
+      currency: 'USD',
+      experience: 'Mid (2-4 years)',
+      description: 'We are looking for a part-time Digital Marketing Manager to lead our online marketing efforts. You will manage SEO, content marketing, paid advertising, and social media campaigns to drive growth and brand awareness in the FinTech space. This is a 20-hour/week role with flexible schedule.\n\nExperience with B2B marketing, marketing automation (HubSpot, Marketo), and analytics (Google Analytics, Mixpanel) is required. FinTech or SaaS marketing experience is a strong plus.',
+      responsibilities: [
+        'Develop and execute digital marketing strategy',
+        'Manage SEO, SEM, and content marketing programs',
+        'Run and optimize paid advertising campaigns',
+        'Analyze marketing performance and ROI',
+        'Collaborate with sales on lead generation',
+        'Manage marketing budget and vendor relationships'
+      ],
+      skills: ['SEO', 'SEM', 'Content Marketing', 'HubSpot', 'Google Analytics', 'Social Media', 'B2B Marketing'],
+      benefits: [
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'remote', label: 'Fully Remote' },
+        { icon: 'learning', label: 'Learning Budget' }
+      ],
+      deadline: new Date(now.getTime() + 20 * 24 * 60 * 60 * 1000),
+      status: 'approved',
+      recruiterId: new ObjectId(saraId),
+      createdAt: new Date(now.getTime() - 28 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 28 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Customer Support Specialist',
+      company: { name: 'CloudScale AI', industry: 'Artificial Intelligence', website: 'https://cloudscale.ai', about: 'CloudScale AI develops cutting-edge machine learning solutions for enterprise clients.', size: '51-200' },
+      category: 'Support',
+      type: 'Full-time',
+      location: 'Dhaka, Bangladesh',
+      isRemote: false,
+      salaryMin: 20000,
+      salaryMax: 30000,
+      currency: 'USD',
+      experience: 'Entry (0-1 years)',
+      description: 'Join our customer success team as a Support Specialist. You will be the first point of contact for our enterprise clients, helping them with technical issues, onboarding, and feature requests. This role involves ticket management, live chat support, and creating knowledge base articles.\n\nWe are looking for someone with excellent communication skills, technical aptitude, and a customer-first mindset. Experience with SaaS support tools (Zendesk, Intercom) is a plus.',
+      responsibilities: [
+        'Respond to customer inquiries via email, chat, and phone',
+        'Troubleshoot technical issues and escalate when needed',
+        'Onboard new customers and conduct product demos',
+        'Create and maintain knowledge base documentation',
+        'Track and report on support metrics (CSAT, response time)',
+        'Collaborate with engineering on bug reports and feature requests'
+      ],
+      skills: ['Customer Support', 'Zendesk', 'Intercom', 'Technical Troubleshooting', 'Communication', 'SaaS'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'learning', label: 'Learning Budget' },
+        { icon: 'pto', label: 'Generous PTO' },
+        { icon: 'flexible', label: 'Shift Flexibility' }
+      ],
+      deadline: new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000), // Past deadline
+      status: 'closed',
+      recruiterId: new ObjectId(ninaId),
+      createdAt: new Date(now.getTime() - 35 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Content Strategist',
+      company: { name: 'TechFlow Systems', industry: 'Technology', website: 'https://techflow.com', about: 'TechFlow Systems builds innovative SaaS solutions for modern businesses.', size: '51-200' },
+      category: 'Marketing',
+      type: 'Contract',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 45000,
+      salaryMax: 65000,
+      currency: 'USD',
+      experience: 'Mid (2-4 years)',
+      description: 'We need a Content Strategist to develop and execute our content marketing strategy. You will create blog posts, whitepapers, case studies, and technical documentation for our developer audience. This is a 6-month contract with flexible hours.\n\nExperience with technical writing, SEO, and developer-focused content is required. You should be comfortable translating complex technical concepts into clear, engaging content.',
+      responsibilities: [
+        'Develop content strategy aligned with business goals',
+        'Write and edit blog posts, whitepapers, and case studies',
+        'Optimize content for SEO and conversion',
+        'Manage content calendar and editorial workflow',
+        'Collaborate with engineering on technical documentation',
+        'Analyze content performance and iterate'
+      ],
+      skills: ['Content Strategy', 'Technical Writing', 'SEO', 'Copywriting', 'CMS', 'Analytics'],
+      benefits: [
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'remote', label: 'Fully Remote' },
+        { icon: 'learning', label: 'Learning Budget' }
+      ],
+      deadline: new Date(now.getTime() + 15 * 24 * 60 * 60 * 1000),
+      status: 'pending',
+      recruiterId: new ObjectId(alexId),
+      createdAt: new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Frontend Developer (React)',
+      company: { name: 'FinGrid Solutions', industry: 'FinTech', website: 'https://fingrid.com', about: 'FinGrid Solutions provides advanced financial analytics and reporting tools for enterprises.', size: '201-500' },
+      category: 'Engineering',
+      type: 'Full-time',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 75000,
+      salaryMax: 105000,
+      currency: 'USD',
+      experience: 'Mid (2-4 years)',
+      description: 'We are hiring a Frontend Developer to build beautiful, performant user interfaces for our financial analytics platform. You will work with React, TypeScript, and modern CSS to create data visualizations, dashboards, and interactive tools. Experience with charting libraries (D3, Recharts, Chart.js) is a plus.\n\nYou will collaborate with designers, backend engineers, and product managers to deliver pixel-perfect, accessible interfaces. Strong attention to detail and passion for UX are essential.',
+      responsibilities: [
+        'Build responsive, accessible UI components with React/TypeScript',
+        'Implement data visualizations and interactive dashboards',
+        'Optimize frontend performance and bundle size',
+        'Write unit and integration tests',
+        'Collaborate with designers on design system implementation',
+        'Participate in code reviews and architectural decisions'
+      ],
+      skills: ['React', 'TypeScript', 'Tailwind CSS', 'D3.js', 'Recharts', 'Testing Library', 'Next.js'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'remote', label: 'Fully Remote' },
+        { icon: 'equity', label: 'Stock Options' },
+        { icon: 'learning', label: 'Learning Budget' }
+      ],
+      deadline: new Date(now.getTime() + 25 * 24 * 60 * 60 * 1000),
+      status: 'pending',
+      recruiterId: new ObjectId(saraId),
+      createdAt: new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Data Engineer',
+      company: { name: 'CloudScale AI', industry: 'Artificial Intelligence', website: 'https://cloudscale.ai', about: 'CloudScale AI develops cutting-edge machine learning solutions for enterprise clients.', size: '51-200' },
+      category: 'Data',
+      type: 'Full-time',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 100000,
+      salaryMax: 140000,
+      currency: 'USD',
+      experience: 'Senior (5+ years)',
+      description: 'We are seeking a Data Engineer to build and maintain our data infrastructure for ML and analytics workloads. You will design data pipelines, manage data lakes, and ensure data quality and governance. Experience with Spark, Airflow, and cloud data warehouses (Snowflake, BigQuery) is required.\n\nYou will work closely with ML engineers and data scientists to enable fast, reliable access to training and inference data. Knowledge of MLOps and feature stores is a plus.',
+      responsibilities: [
+        'Design and build scalable data pipelines and ETL processes',
+        'Manage data lake and warehouse architecture',
+        'Implement data quality checks and monitoring',
+        'Optimize query performance and cost',
+        'Collaborate with ML team on feature engineering',
+        'Ensure data governance and compliance (GDPR, CCPA)'
+      ],
+      skills: ['Python', 'Spark', 'Airflow', 'SQL', 'Snowflake', 'BigQuery', 'Kafka', 'Docker', 'Kubernetes'],
+      benefits: [
+        { icon: 'health', label: 'Health Insurance' },
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'remote', label: 'Fully Remote' },
+        { icon: 'equity', label: 'Stock Options' },
+        { icon: 'learning', label: 'Conference Budget' }
+      ],
+      deadline: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
+      status: 'pending',
+      recruiterId: new ObjectId(ninaId),
+      createdAt: new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Work From Home — Earn Big Fast',
+      company: { name: 'FinGrid Solutions', industry: 'FinTech', website: 'https://fingrid.com', about: 'FinGrid Solutions provides advanced financial analytics and reporting tools for enterprises.', size: '201-500' },
+      category: 'Marketing',
+      type: 'Part-time',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 5000,
+      salaryMax: 200000,
+      currency: 'USD',
+      experience: 'Entry (0-1 years)',
+      description: 'This is a misleading job posting used for testing the rejection flow. It promises unrealistic earnings with vague responsibilities.',
+      responsibilities: [
+        'Work from home',
+        'Earn money fast',
+        'No experience needed'
+      ],
+      skills: ['Sales', 'Marketing'],
+      benefits: [
+        { icon: 'flexible', label: 'Flexible Hours' },
+        { icon: 'remote', label: 'Fully Remote' }
+      ],
+      deadline: new Date(now.getTime() + 10 * 24 * 60 * 60 * 1000),
+      status: 'rejected',
+      rejectReason: 'Misleading salary claims; please provide realistic compensation and clear responsibilities.',
+      recruiterId: new ObjectId(saraId),
+      createdAt: new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000)
+    },
+    {
+      title: 'Senior Engineer',
+      company: { name: 'TechFlow Systems', industry: 'Technology', website: 'https://techflow.com', about: 'TechFlow Systems builds innovative SaaS solutions for modern businesses.', size: '51-200' },
+      category: 'Engineering',
+      type: 'Full-time',
+      location: 'Remote',
+      isRemote: true,
+      salaryMin: 0,
+      salaryMax: 0,
+      currency: 'USD',
+      experience: 'Senior (5+ years)',
+      description: 'This is a vague job posting used for testing the rejection flow. It lacks description, responsibilities, required skills, and salary range.',
+      responsibilities: [],
+      skills: [],
+      benefits: [],
+      deadline: new Date(now.getTime() + 10 * 24 * 60 * 60 * 1000),
+      status: 'rejected',
+      rejectReason: 'Description too vague. Add responsibilities, required skills and salary range.',
+      recruiterId: new ObjectId(alexId),
+      createdAt: new Date(now.getTime() - 12 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000)
+    }
+  ];
+  
+  const jobResults = await db.collection(jobsCol).insertMany(jobs);
+  const jobIds = Object.values(jobResults.insertedIds).map(id => id.toString());
+  console.log(`✅ ${jobs.length} jobs created`);
+  
+  // Create applications (12 applications)
+  console.log('📝 Creating applications...');
+  
+  const placeholderCvImage = 'data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMjAwIiBoZWlnaHQ9IjIwMCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWxsPSIjMTIxNTE5Ii8+PHRleHQgeD0iNTAlIiB5PSI1MCUiIGZvbnQtZmFtaWx5PSJBcmlhbCIgZm9udC1zaXplPSIxNCIgZmlsbD0iIzlBQTNCOCIgdGV4dC1hbmNob3I9Im1pZGRsZSIgZHk9Ii4zZW0iPkNWIEltYWdlPC90ZXh0Pjwvc3ZnPg==';
+  
+  const applications = [
+    {
+      jobId: new ObjectId(jobIds[0]), // Senior Product Designer
+      seekerId: new ObjectId(julianneId),
+      recruiterId: new ObjectId(alexId),
+      fullName: 'Julianne Moore',
+      email: 'julianne@example.com',
+      phone: '+1-555-0101',
+      expectedSalary: 110000,
+      portfolio: 'https://julianne.design',
+      coverLetter: 'I am excited to apply for the Senior Product Designer role at TechFlow Systems. With 6+ years of experience designing B2B SaaS products, I have a deep understanding of complex user workflows and design systems.',
+      cvImage: placeholderCvImage,
+      status: 'offered',
+      createdAt: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[1]), // Full Stack Engineer
+      seekerId: new ObjectId(robertId),
+      recruiterId: new ObjectId(alexId),
+      fullName: 'Robert Downey',
+      email: 'robert@example.com',
+      phone: '+1-555-0102',
+      expectedSalary: 100000,
+      portfolio: 'https://github.com/robertdowney',
+      coverLetter: 'I have been building full-stack applications with Next.js and Node.js for 4 years. I am particularly interested in TechFlow\'s mission to simplify SaaS development.',
+      cvImage: placeholderCvImage,
+      status: 'interviewing',
+      createdAt: new Date(now.getTime() - 15 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[2]), // Data Analyst
+      seekerId: new ObjectId(emmaId),
+      recruiterId: new ObjectId(saraId),
+      fullName: 'Emma Stone',
+      email: 'emma@example.com',
+      phone: '+1-555-0103',
+      expectedSalary: 65000,
+      portfolio: 'https://emma.data',
+      coverLetter: 'I am a data analyst with 3 years of experience in financial analytics. I have strong SQL and Tableau skills and am eager to contribute to FinGrid\'s analytics platform.',
+      cvImage: placeholderCvImage,
+      status: 'applied',
+      createdAt: new Date(monthStart.getTime() + 2 * 24 * 60 * 60 * 1000), // Current month
+      updatedAt: new Date(monthStart.getTime() + 2 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[3]), // Backend Engineer
+      seekerId: new ObjectId(chrisId),
+      recruiterId: new ObjectId(saraId),
+      fullName: 'Chris Pratt',
+      email: 'chris@example.com',
+      phone: '+1-555-0104',
+      expectedSalary: 115000,
+      portfolio: 'https://chris.dev',
+      coverLetter: 'Senior backend engineer with 7 years of experience in Node.js, PostgreSQL, and AWS. I have built high-throughput financial systems and am excited about FinGrid\'s scale challenges.',
+      cvImage: placeholderCvImage,
+      status: 'reviewing',
+      createdAt: new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[4]), // ML Engineer
+      seekerId: new ObjectId(julianneId),
+      recruiterId: new ObjectId(ninaId),
+      fullName: 'Julianne Moore',
+      email: 'julianne@example.com',
+      phone: '+1-555-0101',
+      expectedSalary: 140000,
+      portfolio: 'https://julianne.design',
+      coverLetter: 'While my background is in design, I have been learning ML and am fascinated by CloudScale AI\'s work. I bring a unique perspective on human-centered AI.',
+      cvImage: placeholderCvImage,
+      status: 'rejected',
+      createdAt: new Date(now.getTime() - 25 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[5]), // DevOps Engineer
+      seekerId: new ObjectId(robertId),
+      recruiterId: new ObjectId(ninaId),
+      fullName: 'Robert Downey',
+      email: 'robert@example.com',
+      phone: '+1-555-0102',
+      expectedSalary: 95000,
+      portfolio: 'https://github.com/robertdowney',
+      coverLetter: 'DevOps engineer with 4 years of Kubernetes and AWS experience. I have managed ML workloads on EKS and am familiar with Kubeflow.',
+      cvImage: placeholderCvImage,
+      status: 'offered',
+      createdAt: new Date(now.getTime() - 18 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[6]), // Clinical Data Scientist
+      seekerId: new ObjectId(emmaId),
+      recruiterId: new ObjectId(davidId),
+      fullName: 'Emma Stone',
+      email: 'emma@example.com',
+      phone: '+1-555-0103',
+      expectedSalary: 120000,
+      portfolio: 'https://emma.data',
+      coverLetter: 'Data scientist with healthcare analytics experience. I have worked with EHR data and clinical trial datasets. Very interested in HealthAI\'s mission.',
+      cvImage: placeholderCvImage,
+      status: 'interviewing',
+      createdAt: new Date(monthStart.getTime() + 5 * 24 * 60 * 60 * 1000), // Current month
+      updatedAt: new Date(monthStart.getTime() + 5 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[7]), // Product Manager
+      seekerId: new ObjectId(chrisId),
+      recruiterId: new ObjectId(davidId),
+      fullName: 'Chris Pratt',
+      email: 'chris@example.com',
+      phone: '+1-555-0104',
+      expectedSalary: 125000,
+      portfolio: 'https://chris.dev',
+      coverLetter: 'Product manager with 6 years in HealthTech. I have launched AI-powered clinical tools and understand the regulatory landscape.',
+      cvImage: placeholderCvImage,
+      status: 'reviewing',
+      createdAt: new Date(now.getTime() - 22 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[0]), // Senior Product Designer (duplicate application test)
+      seekerId: new ObjectId(emmaId),
+      recruiterId: new ObjectId(alexId),
+      fullName: 'Emma Stone',
+      email: 'emma@example.com',
+      phone: '+1-555-0103',
+      expectedSalary: 105000,
+      portfolio: 'https://emma.data',
+      coverLetter: 'I would love to join TechFlow as a designer. My data background gives me a unique analytical approach to design decisions.',
+      cvImage: placeholderCvImage,
+      status: 'applied',
+      createdAt: new Date(monthStart.getTime() + 10 * 24 * 60 * 60 * 1000), // Current month - 3rd application for Emma
+      updatedAt: new Date(monthStart.getTime() + 10 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[8]), // UI/UX Design Intern
+      seekerId: new ObjectId(robertId),
+      recruiterId: new ObjectId(alexId),
+      fullName: 'Robert Downey',
+      email: 'robert@example.com',
+      phone: '+1-555-0102',
+      expectedSalary: 7000,
+      portfolio: 'https://github.com/robertdowney',
+      coverLetter: 'Recent graduate looking for an internship to apply my design skills in a real SaaS environment.',
+      cvImage: placeholderCvImage,
+      status: 'rejected',
+      createdAt: new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[9]), // Digital Marketing Manager
+      seekerId: new ObjectId(julianneId),
+      recruiterId: new ObjectId(saraId),
+      fullName: 'Julianne Moore',
+      email: 'julianne@example.com',
+      phone: '+1-555-0101',
+      expectedSalary: 38000,
+      portfolio: 'https://julianne.design',
+      coverLetter: 'Designer transitioning to marketing. I understand user psychology and can apply design thinking to marketing campaigns.',
+      cvImage: placeholderCvImage,
+      status: 'applied',
+      createdAt: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000)
+    },
+    {
+      jobId: new ObjectId(jobIds[10]), // Customer Support Specialist (closed job)
+      seekerId: new ObjectId(chrisId),
+      recruiterId: new ObjectId(ninaId),
+      fullName: 'Chris Pratt',
+      email: 'chris@example.com',
+      phone: '+1-555-0104',
+      expectedSalary: 25000,
+      portfolio: 'https://chris.dev',
+      coverLetter: 'Experienced in customer support for technical products. Looking for a stable role in a growing AI company.',
+      cvImage: placeholderCvImage,
+      status: 'applied',
+      createdAt: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
+    }
+  ];
+  
+  await db.collection(applicationsCol).insertMany(applications);
+  console.log(`✅ ${applications.length} applications created`);
+  
+  // Create saved jobs
+  console.log('🔖 Creating saved jobs...');
+  
+  const savedJobs = [
+    { seekerId: new ObjectId(julianneId), jobId: new ObjectId(jobIds[2]), createdAt: new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000) }, // Data Analyst
+    { seekerId: new ObjectId(julianneId), jobId: new ObjectId(jobIds[5]), createdAt: new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000) }, // DevOps Engineer
+    { seekerId: new ObjectId(robertId), jobId: new ObjectId(jobIds[0]), createdAt: new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000) }, // Senior Product Designer
+    { seekerId: new ObjectId(robertId), jobId: new ObjectId(jobIds[10]), createdAt: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000) }, // Customer Support Specialist (closed)
+    { seekerId: new ObjectId(emmaId), jobId: new ObjectId(jobIds[4]), createdAt: new Date(now.getTime() - 15 * 24 * 60 * 60 * 1000) }, // ML Engineer
+    { seekerId: new ObjectId(emmaId), jobId: new ObjectId(jobIds[1]), createdAt: new Date(monthStart.getTime() + 1 * 24 * 60 * 60 * 1000) }, // Full Stack Engineer (recent)
+    { seekerId: new ObjectId(chrisId), jobId: new ObjectId(jobIds[6]), createdAt: new Date(now.getTime() - 12 * 24 * 60 * 60 * 1000) }, // Clinical Data Scientist
+    { seekerId: new ObjectId(chrisId), jobId: new ObjectId(jobIds[7]), createdAt: new Date(now.getTime() - 8 * 24 * 60 * 60 * 1000) } // Product Manager
+  ];
+  
+  await db.collection(savedJobsCol).insertMany(savedJobs);
+  console.log(`✅ ${savedJobs.length} saved jobs created`);
+  
+  // Create payments
+  console.log('💳 Creating payments...');
+  
+  const payments = [
+    { userId: new ObjectId(julianneId), plan: 'pro', amount: 19, currency: 'USD', stripeSessionId: 'mock_session_julianne_pro', mode: 'mock', status: 'paid', createdAt: new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000) },
+    { userId: new ObjectId(robertId), plan: 'basic', amount: 9, currency: 'USD', stripeSessionId: 'mock_session_robert_basic', mode: 'mock', status: 'paid', createdAt: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000) },
+    { userId: new ObjectId(chrisId), plan: 'ultra', amount: 39, currency: 'USD', stripeSessionId: 'mock_session_chris_ultra', mode: 'mock', status: 'paid', createdAt: new Date(now.getTime() - 60 * 24 * 60 * 60 * 1000) },
+    { userId: new ObjectId(alexId), plan: 'pro', amount: 19, currency: 'USD', stripeSessionId: 'mock_session_alex_pro', mode: 'mock', status: 'paid', createdAt: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000) },
+    { userId: new ObjectId(saraId), plan: 'basic', amount: 9, currency: 'USD', stripeSessionId: 'mock_session_sara_basic', mode: 'mock', status: 'paid', createdAt: new Date(now.getTime() - 25 * 24 * 60 * 60 * 1000) },
+    { userId: new ObjectId(ninaId), plan: 'ultra', amount: 39, currency: 'USD', stripeSessionId: 'mock_session_nina_ultra', mode: 'mock', status: 'paid', createdAt: new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000) },
+    { userId: new ObjectId(emmaId), plan: 'basic', amount: 9, currency: 'USD', stripeSessionId: 'mock_session_emma_failed', mode: 'mock', status: 'failed', createdAt: new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000) }
+  ];
+  
+  await db.collection(paymentsCol).insertMany(payments);
+  console.log(`✅ ${payments.length} payments created`);
+  
+  // Print account list
+  console.log('\n📋 Demo Accounts:');
+  console.log('┌─────────────┬──────────────────────────────┬──────────────┬─────────┬─────────┐');
+  console.log('│ Role        │ Email                        │ Password     │ Plan    │ Note    │');
+  console.log('├─────────────┼──────────────────────────────┼──────────────┼─────────┼─────────┤');
+  console.log('│ Admin       │ admin@pathly.com             │ Admin@123    │ —       │         │');
+  console.log('│ Recruiter   │ alex@techflow.com            │ Recruiter@123│ Pro     │         │');
+  console.log('│ Recruiter   │ sara@fingrid.com             │ Recruiter@123│ Basic   │         │');
+  console.log('│ Recruiter   │ nina@cloudscale.ai           │ Recruiter@123│ Ultra Pro│        │');
+  console.log('│ Recruiter   │ david@healthai.com           │ Recruiter@123│ Free    │ 2 jobs  │');
+  console.log('│ Seeker      │ julianne@example.com         │ Seeker@123   │ Pro     │         │');
+  console.log('│ Seeker      │ robert@example.com           │ Seeker@123   │ Basic   │         │');
+  console.log('│ Seeker      │ emma@example.com             │ Seeker@123   │ Free    │ 3 apps  │');
+  console.log('│ Seeker      │ chris@example.com            │ Seeker@123   │ Ultra Pro│        │');
+  console.log('└─────────────┴──────────────────────────────┴──────────────┴─────────┴─────────┘');
+  console.log('\n🌱 Seeding completed successfully!');
+}
 
 // ===== 11. START SERVER =====
 async function startServer() {
@@ -372,7 +1336,10 @@ async function startServer() {
   
   console.log('✅ MongoDB connected');
   console.log('✅ Indexes created');
-
+  
+  // Run seed
+  await seedDatabase();
+  
   // Health route
   app.get('/', (req, res) => {
     res.json('Pathly API running');
