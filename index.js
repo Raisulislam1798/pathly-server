@@ -18,10 +18,21 @@ if (!stripe) {
   console.warn('⚠️  STRIPE_SECRET_KEY not set — running in MOCK payment mode');
 }
 
+const ALLOWED_ORIGINS = [
+  'https://pathly-client.vercel.app',
+  'http://localhost:3000',
+  process.env.CLIENT_URL
+].filter(Boolean);
+
 // CORS - must be before other middleware
 app.use(cors({
-  origin: CLIENT_URL,
-  credentials: true
+  origin: (origin, callback) => {
+    if (!origin || ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
+    return callback(new Error('Not allowed by CORS'));
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Cookie'],
 }));
 
 // Health check (top-level)
@@ -112,7 +123,7 @@ export const auth = betterAuth({
   },
   secret: BETTER_AUTH_SECRET,
   baseURL: BETTER_AUTH_URL,
-  trustedOrigins: [CLIENT_URL],
+  trustedOrigins: ALLOWED_ORIGINS,
   plugins: [
     jwt()
   ],
