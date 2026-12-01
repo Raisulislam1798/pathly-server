@@ -1190,7 +1190,7 @@ app.post('/create-checkout-session', verifyJWT, asyncHandler(async (req, res) =>
 
   const priceInCents = getPriceInCents(plan);
   const planName = PLANS[plan].name;
-  const successUrl = `${CLIENT_URL || 'https://pathly-client.vercel.app'}/payment-success?session_id={CHECKOUT_SESSION_ID}`;
+  const successUrl = `${(CLIENT_URL && CLIENT_URL.includes('pathly-client')) ? CLIENT_URL : 'https://pathly-client.vercel.app'}/payment-success?session_id={CHECKOUT_SESSION_ID}`;
   const cancelUrl = `${CLIENT_URL}/pricing`;
 
   let sessionUrl;
