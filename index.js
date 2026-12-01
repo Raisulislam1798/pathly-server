@@ -261,6 +261,7 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 const JWKS = createRemoteJWKSet(new URL(`${BETTER_AUTH_URL}/api/auth/jwks`));
 
 const verifyJWT = asyncHandler(async (req, res, next) => {
+  console.log('[VERIFY JWT] Checking:', req.method, req.url);
   // Try to get token from Authorization header (Bearer token)
   let token = null;
   const authHeader = req.headers.authorization;
@@ -683,7 +684,7 @@ app.get('/recruiter/usage', verifyJWT, verifyRole('recruiter'), asyncHandler(asy
 // Will be implemented in Phase 7
 
 // ===== 8. ADMIN ROUTES =====
-// Will be implemented in Phase 6
+// Will be registered in startServer() after middleware
 
 // ===== 9. PLANS & STRIPE =====
 // Will be implemented in Phase 8
@@ -1607,6 +1608,256 @@ async function startServer() {
       location: user.location,
       skills: user.skills || [],
       usage: { used, limit, plan: effectivePlan, resetsAt: monthEnd }
+    });
+  }));
+
+  console.log('[DEBUG] Registering admin routes...');
+  // ===== 8. ADMIN ROUTES (registered here after middleware) =====
+  // GET /admin/stats - Dashboard stats
+  app.get('/admin/stats', verifyJWT, verifyRole('admin'), asyncHandler(async (req, res) => {
+    console.log('[ADMIN STATS] Route hit');
+    const [totalUsers, pendingJobs, approvedJobs, totalApplications] = await Promise.all([
+      db.collection(usersCol).countDocuments({ role: { $ne: 'admin' } }),
+      db.collection(jobsCol).countDocuments({ status: 'pending' }),
+      db.collection(jobsCol).countDocuments({ status: 'approved' }),
+      db.collection(applicationsCol).countDocuments()
+    ]);
+
+    // Active subscriptions (non-free, non-expired)
+    const activeSubscriptions = await db.collection(usersCol).countDocuments({
+      role: { $ne: 'admin' },
+      plan: { $ne: 'free' },
+      planExpiresAt: { $gt: new Date() }
+    });
+
+    // Total revenue from paid payments
+    const revenueResult = await db.collection(paymentsCol).aggregate([
+      { $match: { status: 'paid' } },
+      { $group: { _id: null, total: { $sum: '$amount' } } }
+    ]).toArray();
+    const totalRevenue = revenueResult[0]?.total || 0;
+
+    res.json({
+      totalUsers,
+      pendingJobs,
+      approvedJobs,
+      totalApplications,
+      activeSubscriptions,
+      totalRevenue
+    });
+  }));
+
+  // GET /admin/jobs - All jobs with filters
+  app.get('/admin/jobs', verifyJWT, verifyRole('admin'), asyncHandler(async (req, res) => {
+    const { status, search, page = 1, limit = 20 } = req.query;
+
+    const query = {};
+    if (status) query.status = status;
+    if (search) {
+      const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$or = [
+        { title: { $regex: escapedSearch, $options: 'i' } },
+        { 'company.name': { $regex: escapedSearch, $options: 'i' } }
+      ];
+    }
+
+    const pageNum = Math.max(1, parseInt(page));
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit)));
+    const { skip } = paginate(query, pageNum, limitNum);
+
+    const [items, total] = await Promise.all([
+      db.collection(jobsCol).find(query).sort({ createdAt: -1 }).skip(skip).limit(limitNum).toArray(),
+      db.collection(jobsCol).countDocuments(query)
+    ]);
+
+    // Get recruiter info for each job
+    const recruiterIds = [...new Set(items.map(j => j.recruiterId.toString()))];
+    const recruiters = await db.collection(usersCol).find({ _id: { $in: recruiterIds.map(id => toObjectId(id)) } }).toArray();
+    const recruiterMap = new Map(recruiters.map(r => [r._id.toString(), { name: r.name, email: r.email, companyName: r.companyName }]));
+
+    res.json({
+      items: items.map(job => ({
+        ...job,
+        id: job._id.toString(),
+        recruiterId: job.recruiterId.toString(),
+        recruiter: recruiterMap.get(job.recruiterId.toString())
+      })),
+      total,
+      page: pageNum,
+      pages: Math.ceil(total / limitNum)
+    });
+  }));
+
+  // GET /admin/jobs/:id - Full job details with recruiter info
+  app.get('/admin/jobs/:id', verifyJWT, verifyRole('admin'), asyncHandler(async (req, res) => {
+    const objectId = toObjectId(req.params.id);
+    if (!objectId) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
+
+    const job = await db.collection(jobsCol).findOne({ _id: objectId });
+    if (!job) return res.status(404).json({ error: 'Job not found', code: 'NOT_FOUND' });
+
+    const recruiter = await db.collection(usersCol).findOne({ _id: job.recruiterId });
+    const applicantsCount = await db.collection(applicationsCol).countDocuments({ jobId: objectId });
+
+    res.json({
+      ...job,
+      id: job._id.toString(),
+      recruiterId: job.recruiterId.toString(),
+      recruiter: recruiter ? { name: recruiter.name, email: recruiter.email, companyName: recruiter.companyName, plan: recruiter.plan } : null,
+      applicantsCount
+    });
+  }));
+
+  // PATCH /admin/jobs/:id - Approve or Reject job
+  app.patch('/admin/jobs/:id', verifyJWT, verifyRole('admin'), asyncHandler(async (req, res) => {
+    const objectId = toObjectId(req.params.id);
+    if (!objectId) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
+
+    const { action, reason } = req.body;
+    if (!['approve', 'reject'].includes(action)) {
+      return res.status(400).json({ error: 'Invalid action. Must be "approve" or "reject"', code: 'INVALID_ACTION' });
+    }
+
+    const job = await db.collection(jobsCol).findOne({ _id: objectId });
+    if (!job) return res.status(404).json({ error: 'Job not found', code: 'NOT_FOUND' });
+
+    if (job.status !== 'pending') {
+      return res.status(409).json({ error: 'Only pending jobs can be approved or rejected', code: 'INVALID_STATUS_TRANSITION' });
+    }
+
+    if (action === 'reject') {
+      if (!reason?.trim()) {
+        return res.status(400).json({ error: 'Rejection reason is required', code: 'MISSING_REASON' });
+      }
+      await db.collection(jobsCol).updateOne(
+        { _id: objectId },
+        { $set: { status: 'rejected', rejectReason: reason.trim(), reviewedBy: req.user._id, reviewedAt: new Date(), updatedAt: new Date() } }
+      );
+    } else if (action === 'approve') {
+      await db.collection(jobsCol).updateOne(
+        { _id: objectId },
+        { $set: { status: 'approved', reviewedBy: req.user._id, reviewedAt: new Date(), updatedAt: new Date() } }
+      );
+    }
+
+    const updatedJob = await db.collection(jobsCol).findOne({ _id: objectId });
+    res.json({
+      ...updatedJob,
+      id: updatedJob._id.toString(),
+      recruiterId: updatedJob.recruiterId.toString()
+    });
+  }));
+
+  // GET /admin/users - User list with filters
+  app.get('/admin/users', verifyJWT, verifyRole('admin'), asyncHandler(async (req, res) => {
+    const { role, search, page = 1, limit = 20 } = req.query;
+
+    const query = { role: { $ne: 'admin' } };
+    if (role) query.role = role;
+    if (search) {
+      const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$or = [
+        { name: { $regex: escapedSearch, $options: 'i' } },
+        { email: { $regex: escapedSearch, $options: 'i' } }
+      ];
+    }
+
+    const pageNum = Math.max(1, parseInt(page));
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit)));
+    const { skip } = paginate(query, pageNum, limitNum);
+
+    const [items, total] = await Promise.all([
+      db.collection(usersCol).find(query).sort({ createdAt: -1 }).skip(skip).limit(limitNum).toArray(),
+      db.collection(usersCol).countDocuments(query)
+    ]);
+
+    res.json({
+      items: items.map(user => ({
+        id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        plan: user.plan,
+        planExpiresAt: user.planExpiresAt,
+        status: user.status,
+        companyName: user.companyName,
+        createdAt: user.createdAt
+      })),
+      total,
+      page: pageNum,
+      pages: Math.ceil(total / limitNum)
+    });
+  }));
+
+  // PATCH /admin/users/:id - Block or Unblock user
+  app.patch('/admin/users/:id', verifyJWT, verifyRole('admin'), asyncHandler(async (req, res) => {
+    const objectId = toObjectId(req.params.id);
+    if (!objectId) return res.status(400).json({ error: 'Invalid user ID', code: 'INVALID_ID' });
+
+    const { action } = req.body;
+    if (!['block', 'unblock'].includes(action)) {
+      return res.status(400).json({ error: 'Invalid action. Must be "block" or "unblock"', code: 'INVALID_ACTION' });
+    }
+
+    // Prevent admin from blocking themselves
+    if (req.user._id.toString() === objectId.toString()) {
+      return res.status(403).json({ error: 'You cannot block yourself', code: 'CANNOT_BLOCK_SELF' });
+    }
+
+    const targetUser = await db.collection(usersCol).findOne({ _id: objectId });
+    if (!targetUser) return res.status(404).json({ error: 'User not found', code: 'NOT_FOUND' });
+
+    // Prevent blocking another admin
+    if (targetUser.role === 'admin') {
+      return res.status(403).json({ error: 'Cannot block admin users', code: 'CANNOT_BLOCK_ADMIN' });
+    }
+
+    const newStatus = action === 'block' ? 'blocked' : 'active';
+    await db.collection(usersCol).updateOne(
+      { _id: objectId },
+      { $set: { status: newStatus, updatedAt: new Date() } }
+    );
+
+    res.json({ success: true, status: newStatus });
+  }));
+
+  // GET /admin/payments - Payments table with summary
+  app.get('/admin/payments', verifyJWT, verifyRole('admin'), asyncHandler(async (req, res) => {
+    const { page = 1, limit = 20 } = req.query;
+
+    const pageNum = Math.max(1, parseInt(page));
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit)));
+    const query = {};
+    const { skip } = paginate(query, pageNum, limitNum);
+
+    const [items, total, summary] = await Promise.all([
+      db.collection(paymentsCol).find(query).sort({ createdAt: -1 }).skip(skip).limit(limitNum).toArray(),
+      db.collection(paymentsCol).countDocuments(query),
+      db.collection(paymentsCol).aggregate([
+        { $match: { status: 'paid' } },
+        { $group: { _id: '$plan', count: { $sum: 1 }, revenue: { $sum: '$amount' } } },
+        { $sort: { revenue: -1 } }
+      ]).toArray()
+    ]);
+
+    // Get user info for each payment
+    const userIds = [...new Set(items.map(p => p.userId.toString()))];
+    const users = await db.collection(usersCol).find({ _id: { $in: userIds.map(id => toObjectId(id)) } }).toArray();
+    const userMap = new Map(users.map(u => [u._id.toString(), { name: u.name, email: u.email }]));
+
+    const totalRevenue = summary.reduce((sum, s) => sum + s.revenue, 0);
+
+    res.json({
+      items: items.map(payment => ({
+        ...payment,
+        id: payment._id.toString(),
+        userId: payment.userId.toString(),
+        user: userMap.get(payment.userId.toString())
+      })),
+      total,
+      page: pageNum,
+      pages: Math.ceil(total / limitNum),
+      summary: { totalRevenue, byPlan: summary }
     });
   }));
 
