@@ -7,7 +7,7 @@ import Stripe from 'stripe';
 const app = express();
 
 const PORT = process.env.PORT || 5000;
-const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:3000';
+const CLIENT_URL = process.env.CLIENT_URL || 'https://pathly-client.vercel.app';
 const BETTER_AUTH_URL = process.env.BETTER_AUTH_URL || 'http://localhost:5000';
 const BETTER_AUTH_SECRET = process.env.BETTER_AUTH_SECRET;
 const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
@@ -1190,7 +1190,7 @@ app.post('/create-checkout-session', verifyJWT, asyncHandler(async (req, res) =>
 
   const priceInCents = getPriceInCents(plan);
   const planName = PLANS[plan].name;
-  const successUrl = `${CLIENT_URL}/payment-success?session_id={CHECKOUT_SESSION_ID}`;
+  const successUrl = `${CLIENT_URL || 'https://pathly-client.vercel.app'}/payment-success?session_id={CHECKOUT_SESSION_ID}`;
   const cancelUrl = `${CLIENT_URL}/pricing`;
 
   let sessionUrl;
