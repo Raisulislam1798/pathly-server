@@ -2,6 +2,7 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+import Stripe from 'stripe';
 
 const app = express();
 
@@ -9,6 +10,13 @@ const PORT = process.env.PORT || 5000;
 const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:3000';
 const BETTER_AUTH_URL = process.env.BETTER_AUTH_URL || 'http://localhost:5000';
 const BETTER_AUTH_SECRET = process.env.BETTER_AUTH_SECRET;
+const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
+
+// Initialize Stripe (will be null in mock mode)
+const stripe = STRIPE_SECRET_KEY ? new Stripe(STRIPE_SECRET_KEY, { apiVersion: '2025-08-27.basil' }) : null;
+if (!stripe) {
+  console.warn('⚠️  STRIPE_SECRET_KEY not set — running in MOCK payment mode');
+}
 
 // CORS - must be before other middleware
 app.use(cors({
@@ -111,7 +119,7 @@ export const auth = betterAuth({
         type: 'string',
         defaultValue: 'seeker',
         required: false,
-        input: false
+        input: true
       },
       companyName: {
         type: 'string',
@@ -175,6 +183,9 @@ export const auth = betterAuth({
           if (role !== 'seeker' && role !== 'recruiter') {
             throw new Error('Invalid role. Must be seeker or recruiter');
           }
+          
+          // Return the role to be set on the user object
+          return { role };
         }
       }
     }
@@ -333,11 +344,13 @@ const verifyRole = (...roles) => asyncHandler(async (req, res, next) => {
   if (!req.user) {
     return res.status(401).json({ error: 'Authentication required', code: 'UNAUTHORIZED' });
   }
-  
-  if (!roles.includes(req.user.role)) {
+
+  const userRole = req.user.role?.toLowerCase();
+  const allowedRoles = roles.map(r => r.toLowerCase());
+  if (!allowedRoles.includes(userRole)) {
     return res.status(403).json({ error: 'Insufficient permissions', code: 'FORBIDDEN' });
   }
-  
+
   next();
 });
 
@@ -358,7 +371,13 @@ app.get('/jobs', asyncHandler(async (req, res) => {
   }
   
   if (remote === 'true') query.isRemote = true;
-  if (type) query.type = type;
+  if (type) {
+    const types = Array.isArray(type) ? type : [type];
+    const normalizedTypes = types.map(t => t.trim()).filter(Boolean);
+    if (normalizedTypes.length > 0) {
+      query.type = { $in: normalizedTypes };
+    }
+  }
   if (category) query.category = category;
   if (company) query['company.name'] = company;
   
@@ -466,8 +485,9 @@ app.post('/recruiter/jobs', verifyJWT, verifyRole('recruiter'), asyncHandler(asy
     experience, description, responsibilities, skills, benefits, deadline, company
   } = req.body;
 
-  // Validate required fields
-  if (!title || !category || !type || !location || !experience || !description) {
+  // Validate required fields (location optional for remote jobs)
+  const locationRequired = !isRemote;
+  if (!title || !category || !type || (locationRequired && !location) || !experience || !description) {
     return res.status(400).json({ error: 'Missing required fields', code: 'MISSING_FIELDS' });
   }
 
@@ -621,6 +641,22 @@ app.patch('/recruiter/jobs/:id', verifyJWT, verifyRole('recruiter'), asyncHandle
     id: updatedJob._id.toString(),
     recruiterId: updatedJob.recruiterId.toString()
   });
+}));
+
+// DELETE /recruiter/jobs/:id - Delete own job
+app.delete('/recruiter/jobs/:id', verifyJWT, verifyRole('recruiter'), asyncHandler(async (req, res) => {
+  const objectId = toObjectId(req.params.id);
+  if (!objectId) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
+
+  const result = await db.collection(jobsCol).deleteOne({ _id: objectId, recruiterId: req.user._id });
+  if (result.deletedCount === 0) return res.status(404).json({ error: 'Job not found', code: 'NOT_FOUND' });
+
+  // Also delete related applications
+  await db.collection(applicationsCol).deleteMany({ jobId: objectId });
+  // Also delete related saved jobs
+  await db.collection(savedJobsCol).deleteMany({ jobId: objectId });
+
+  res.json({ success: true, message: 'Job deleted successfully' });
 }));
 
 // GET /recruiter/stats - Dashboard stats
@@ -815,9 +851,10 @@ app.post('/applications', verifyJWT, verifyRole('seeker'), asyncHandler(async (r
   const jobObjectId = toObjectId(jobId);
   if (!jobObjectId) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
 
-  // Check if job exists and is approved
-  const job = await db.collection(jobsCol).findOne({ _id: jobObjectId, status: 'approved' });
-  if (!job) return res.status(404).json({ error: 'Job not found or not accepting applications', code: 'NOT_FOUND' });
+  // Check if job exists and is accepting applications
+  const job = await db.collection(jobsCol).findOne({ _id: jobObjectId, status: { $in: ['approved', 'closed'] } });
+  if (!job) return res.status(404).json({ error: 'Job not found', code: 'NOT_FOUND' });
+  if (job.status === 'closed') return res.status(400).json({ error: 'Job is closed and not accepting applications', code: 'JOB_CLOSED' });
 
   // Check if already applied
   const existing = await db.collection(applicationsCol).findOne({ jobId: jobObjectId, seekerId: req.user._id });
@@ -1104,7 +1141,215 @@ app.patch('/seeker/settings', verifyJWT, verifyRole('seeker'), asyncHandler(asyn
 // Will be registered in startServer() after middleware
 
 // ===== 9. PLANS & STRIPE =====
-// Will be implemented in Phase 8
+const USD_TO_BDT = 120;
+
+// Helper: get price in cents for Stripe (always USD)
+const getPriceInCents = (planId, currency = 'USD') => {
+  const plan = PLANS[planId];
+  if (!plan) return null;
+  return plan.price * 100; // Stripe expects cents
+};
+
+// POST /create-checkout-session - Create Stripe checkout session
+app.post('/create-checkout-session', verifyJWT, asyncHandler(async (req, res) => {
+  const { plan, currency = 'USD' } = req.body;
+  const validPlans = ['basic', 'pro', 'ultra'];
+  
+  if (!validPlans.includes(plan)) {
+    return res.status(400).json({ error: 'Invalid plan. Must be basic, pro, or ultra', code: 'INVALID_PLAN' });
+  }
+
+  const user = req.user;
+  const effectivePlan = getEffectivePlan(user);
+  if (effectivePlan === plan) {
+    return res.status(400).json({ error: 'You are already on this plan', code: 'SAME_PLAN' });
+  }
+
+  const priceInCents = getPriceInCents(plan);
+  const planName = PLANS[plan].name;
+  const successUrl = `${CLIENT_URL}/payment-success?session_id={CHECKOUT_SESSION_ID}`;
+  const cancelUrl = `${CLIENT_URL}/pricing`;
+
+  let sessionUrl;
+
+  if (stripe) {
+    // Real Stripe mode
+    const stripeSession = await stripe.checkout.sessions.create({
+      mode: 'payment',
+      payment_method_types: ['card'],
+      line_items: [{
+        price_data: {
+          currency: 'usd', // Stripe only supports USD for now; BDT shown in UI only
+          product_data: {
+            name: `Pathly ${planName} Plan`,
+            description: `${planName} plan - 30 days access`,
+          },
+          unit_amount: priceInCents,
+        },
+        quantity: 1,
+      }],
+      success_url: successUrl,
+      cancel_url: cancelUrl,
+      client_reference_id: user._id.toString(),
+      metadata: {
+        userId: user._id.toString(),
+        plan,
+        currency,
+      },
+    });
+    sessionUrl = stripeSession.url;
+  } else {
+    // MOCK mode
+    const mockSessionId = `mock_${plan}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    sessionUrl = `${CLIENT_URL}/payment-success?mock=1&session_id=${mockSessionId}&plan=${plan}&currency=${currency}`;
+    console.log(`[MOCK] Created checkout session: ${mockSessionId} for user ${user.email} (${plan})`);
+  }
+
+  res.json({ url: sessionUrl });
+}));
+
+// POST /payment-success - Verify payment and activate plan
+app.post('/payment-success', verifyJWT, asyncHandler(async (req, res) => {
+  const { sessionId } = req.body;
+  
+  if (!sessionId) {
+    return res.status(400).json({ error: 'Missing session_id', code: 'MISSING_SESSION_ID' });
+  }
+
+  const user = req.user;
+  let paymentData = null;
+  let plan = null;
+
+  if (sessionId.startsWith('mock_')) {
+    // MOCK mode verification
+    const parts = sessionId.split('_');
+    plan = parts[1]; // basic, pro, ultra
+    if (!PLANS[plan]) {
+      return res.status(400).json({ error: 'Invalid plan in mock session', code: 'INVALID_PLAN' });
+    }
+
+    // Check idempotency - prevent duplicate processing
+    const existingPayment = await db.collection(paymentsCol).findOne({ stripeSessionId: sessionId });
+    if (existingPayment) {
+      return res.json({ success: true, message: 'Payment already processed', plan });
+    }
+
+    paymentData = {
+      userId: user._id,
+      plan,
+      amount: PLANS[plan].price,
+      currency: 'USD',
+      stripeSessionId: sessionId,
+      mode: 'mock',
+      status: 'paid',
+      createdAt: new Date(),
+    };
+  } else if (stripe) {
+    // Real Stripe verification
+    const stripeSession = await stripe.checkout.sessions.retrieve(sessionId);
+    
+    if (stripeSession.payment_status !== 'paid') {
+      return res.status(400).json({ error: 'Payment not completed', code: 'PAYMENT_NOT_PAID' });
+    }
+
+    // Verify this session belongs to the current user
+    if (stripeSession.client_reference_id !== user._id.toString()) {
+      return res.status(403).json({ error: 'Session does not belong to current user', code: 'SESSION_MISMATCH' });
+    }
+
+    plan = stripeSession.metadata?.plan;
+    if (!plan || !PLANS[plan]) {
+      return res.status(400).json({ error: 'Invalid plan in session metadata', code: 'INVALID_PLAN' });
+    }
+
+    // Check idempotency
+    const existingPayment = await db.collection(paymentsCol).findOne({ stripeSessionId: sessionId });
+    if (existingPayment) {
+      return res.json({ success: true, message: 'Payment already processed', plan });
+    }
+
+    paymentData = {
+      userId: user._id,
+      plan,
+      amount: PLANS[plan].price,
+      currency: 'USD',
+      stripeSessionId: sessionId,
+      mode: 'stripe',
+      status: 'paid',
+      createdAt: new Date(),
+    };
+  } else {
+    return res.status(400).json({ error: 'Stripe not configured', code: 'STRIPE_NOT_CONFIGURED' });
+  }
+
+  // Activate plan (30 days from now)
+  const planExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+  
+  await Promise.all([
+    db.collection(usersCol).updateOne(
+      { _id: user._id },
+      { $set: { plan, planExpiresAt, updatedAt: new Date() } }
+    ),
+    db.collection(paymentsCol).insertOne(paymentData),
+  ]);
+
+  res.json({ success: true, message: 'Plan activated successfully', plan, planExpiresAt });
+}));
+
+// GET /my-subscription - Current plan and usage
+app.get('/my-subscription', verifyJWT, asyncHandler(async (req, res) => {
+  const user = req.user;
+  const effectivePlan = getEffectivePlan(user);
+  const limit = getLimit(user.role, effectivePlan);
+  
+  const monthStart = startOfMonth();
+  const monthEnd = endOfMonth();
+
+  let used = 0;
+  if (user.role === 'recruiter') {
+    used = await db.collection(jobsCol).countDocuments({
+      recruiterId: user._id,
+      createdAt: { $gte: monthStart, $lte: monthEnd }
+    });
+  } else if (user.role === 'seeker') {
+    used = await db.collection(applicationsCol).countDocuments({
+      seekerId: user._id,
+      createdAt: { $gte: monthStart, $lte: monthEnd }
+    });
+  }
+
+  res.json({
+    plan: effectivePlan,
+    planExpiresAt: user.planExpiresAt,
+    usage: { used, limit, plan: effectivePlan, resetsAt: monthEnd },
+  });
+}));
+
+// GET /my-payments - Payment history
+app.get('/my-payments', verifyJWT, asyncHandler(async (req, res) => {
+  const user = req.user;
+  const { page = 1, limit = 20 } = req.query;
+  
+  const pageNum = Math.max(1, parseInt(page));
+  const limitNum = Math.min(50, Math.max(1, parseInt(limit)));
+  const { skip } = paginate({}, pageNum, limitNum);
+
+  const [items, total] = await Promise.all([
+    db.collection(paymentsCol).find({ userId: user._id }).sort({ createdAt: -1 }).skip(skip).limit(limitNum).toArray(),
+    db.collection(paymentsCol).countDocuments({ userId: user._id })
+  ]);
+
+  res.json({
+    items: items.map(p => ({
+      ...p,
+      id: p._id.toString(),
+      userId: p.userId.toString()
+    })),
+    total,
+    page: pageNum,
+    pages: Math.ceil(total / limitNum)
+  });
+}));
 
 // ===== 10. SEED DATA =====
 async function seedDatabase() {
@@ -2157,7 +2402,7 @@ async function startServer() {
       );
     }
 
-    const updatedJob = await db.collection(jobsCol).findOne({ _id: objectId });
+const updatedJob = await db.collection(jobsCol).findOne({ _id: objectId });
     res.json({
       ...updatedJob,
       id: updatedJob._id.toString(),
@@ -2165,7 +2410,23 @@ async function startServer() {
     });
   }));
 
-  // GET /admin/users - User list with filters
+// DELETE /admin/jobs/:id - Delete any job
+app.delete('/admin/jobs/:id', verifyJWT, verifyRole('admin'), asyncHandler(async (req, res) => {
+  const objectId = toObjectId(req.params.id);
+  if (!objectId) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
+
+  const result = await db.collection(jobsCol).deleteOne({ _id: objectId });
+  if (result.deletedCount === 0) return res.status(404).json({ error: 'Job not found', code: 'NOT_FOUND' });
+
+  // Also delete related applications
+  await db.collection(applicationsCol).deleteMany({ jobId: objectId });
+  // Also delete related saved jobs
+  await db.collection(savedJobsCol).deleteMany({ jobId: objectId });
+
+  res.json({ success: true, message: 'Job deleted successfully' });
+}));
+
+// GET /admin/users - User list with filters
   app.get('/admin/users', verifyJWT, verifyRole('admin'), asyncHandler(async (req, res) => {
     const { role, search, page = 1, limit = 20 } = req.query;
 
