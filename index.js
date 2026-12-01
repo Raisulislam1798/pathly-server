@@ -24,6 +24,9 @@ app.use(cors({
   credentials: true
 }));
 
+// Health check (top-level)
+app.get('/', (req, res) => res.status(200).json({ status: 'ok', service: 'pathly-server' }));
+
 // ===== 2. DATABASE & HELPERS (mongo client, collections, indexes, utils) =====
 import { MongoClient, ObjectId } from 'mongodb';
 
@@ -2229,11 +2232,6 @@ async function startServer() {
   // Run seed
   await seedDatabase();
   
-  // Health route
-  app.get('/', (req, res) => {
-    res.json({ status: 'ok', service: 'pathly-server' });
-  });
-
   // GET /me - Current user with effective plan
   app.get('/me', verifyJWT, asyncHandler(async (req, res) => {
     const user = req.user;
