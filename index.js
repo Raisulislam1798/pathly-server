@@ -680,8 +680,425 @@ app.get('/recruiter/usage', verifyJWT, verifyRole('recruiter'), asyncHandler(asy
   res.json({ used, limit, plan: effectivePlan, resetsAt: monthEnd });
 }));
 
+// ===== 6b. RECRUITER APPLICANTS ROUTES =====
+// GET /recruiter/applicants - List applicants for recruiter's jobs
+app.get('/recruiter/applicants', verifyJWT, verifyRole('recruiter'), asyncHandler(async (req, res) => {
+  const { jobId, status, page = 1, limit = 20 } = req.query;
+
+  const pageNum = Math.max(1, parseInt(page));
+  const limitNum = Math.min(100, Math.max(1, parseInt(limit)));
+
+  // First get recruiter's job IDs
+  const recruiterJobs = await db.collection(jobsCol).find({ recruiterId: req.user._id }).project({ _id: 1 }).toArray();
+  const jobIds = recruiterJobs.map(j => j._id);
+
+  if (jobIds.length === 0) {
+    return res.json({ items: [], total: 0, page: pageNum, pages: 0 });
+  }
+
+  const query = { jobId: { $in: jobIds } };
+  if (jobId) {
+    if (!ObjectId.isValid(jobId)) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
+    query.jobId = new ObjectId(jobId);
+  }
+  if (status) query.status = status;
+
+  const { skip } = paginate(query, pageNum, limitNum);
+
+  const [items, total] = await Promise.all([
+    db.collection(applicationsCol).find(query).sort({ createdAt: -1 }).skip(skip).limit(limitNum).toArray(),
+    db.collection(applicationsCol).countDocuments(query)
+  ]);
+
+  // Get job info for each application
+  const applicationJobIds = [...new Set(items.map(a => a.jobId.toString()))];
+  const jobs = await db.collection(jobsCol).find({ _id: { $in: applicationJobIds.map(id => toObjectId(id)) } }).project({ title: 1, company: 1 }).toArray();
+  const jobMap = new Map(jobs.map(j => [j._id.toString(), { title: j.title, company: j.company }]));
+
+  // Get seeker info for each application
+  const seekerIds = [...new Set(items.map(a => a.seekerId.toString()))];
+  const seekers = await db.collection(usersCol).find({ _id: { $in: seekerIds.map(id => toObjectId(id)) } }).project({ name: 1, email: 1, headline: 1, location: 1 }).toArray();
+  const seekerMap = new Map(seekers.map(s => [s._id.toString(), { name: s.name, email: s.email, headline: s.headline, location: s.location }]));
+
+  res.json({
+    items: items.map(app => ({
+      ...app,
+      id: app._id.toString(),
+      jobId: app.jobId.toString(),
+      seekerId: app.seekerId.toString(),
+      recruiterId: app.recruiterId.toString(),
+      job: jobMap.get(app.jobId.toString()),
+      seeker: seekerMap.get(app.seekerId.toString())
+    })),
+    total,
+    page: pageNum,
+    pages: Math.ceil(total / limitNum)
+  });
+}));
+
+// GET /recruiter/applicants/:id - Full applicant details
+app.get('/recruiter/applicants/:id', verifyJWT, verifyRole('recruiter'), asyncHandler(async (req, res) => {
+  const objectId = toObjectId(req.params.id);
+  if (!objectId) return res.status(400).json({ error: 'Invalid applicant ID', code: 'INVALID_ID' });
+
+  const application = await db.collection(applicationsCol).findOne({ _id: objectId });
+  if (!application) return res.status(404).json({ error: 'Application not found', code: 'NOT_FOUND' });
+
+  // Verify this application is for one of the recruiter's jobs
+  const job = await db.collection(jobsCol).findOne({ _id: application.jobId, recruiterId: req.user._id });
+  if (!job) return res.status(403).json({ error: 'Not authorized to view this application', code: 'FORBIDDEN' });
+
+  // Get seeker details
+  const seeker = await db.collection(usersCol).findOne({ _id: application.seekerId });
+  if (!seeker) return res.status(404).json({ error: 'Seeker not found', code: 'NOT_FOUND' });
+
+  res.json({
+    ...application,
+    id: application._id.toString(),
+    jobId: application.jobId.toString(),
+    seekerId: application.seekerId.toString(),
+    recruiterId: application.recruiterId.toString(),
+    seeker: {
+      id: seeker._id.toString(),
+      name: seeker.name,
+      email: seeker.email,
+      phone: seeker.phone,
+      headline: seeker.headline,
+      location: seeker.location,
+      skills: seeker.skills || [],
+      resumeImage: seeker.resumeImage
+    },
+    job: {
+      id: job._id.toString(),
+      title: job.title,
+      company: job.company
+    }
+  });
+}));
+
+// PATCH /recruiter/applications/:id - Update application status
+app.patch('/recruiter/applications/:id', verifyJWT, verifyRole('recruiter'), asyncHandler(async (req, res) => {
+  const { status } = req.body;
+  const validStatuses = ['reviewing', 'interviewing', 'offered', 'rejected'];
+  if (!validStatuses.includes(status)) {
+    return res.status(400).json({ error: 'Invalid status', code: 'INVALID_STATUS' });
+  }
+
+  const objectId = toObjectId(req.params.id);
+  if (!objectId) return res.status(400).json({ error: 'Invalid application ID', code: 'INVALID_ID' });
+
+  const application = await db.collection(applicationsCol).findOne({ _id: objectId });
+  if (!application) return res.status(404).json({ error: 'Application not found', code: 'NOT_FOUND' });
+
+  // Verify this application is for one of the recruiter's jobs
+  const job = await db.collection(jobsCol).findOne({ _id: application.jobId, recruiterId: req.user._id });
+  if (!job) return res.status(403).json({ error: 'Not authorized to update this application', code: 'FORBIDDEN' });
+
+  await db.collection(applicationsCol).updateOne(
+    { _id: objectId },
+    { $set: { status, updatedAt: new Date() } }
+  );
+
+  res.json({ success: true, status });
+}));
+
 // ===== 7. JOB SEEKER ROUTES =====
-// Will be implemented in Phase 7
+// POST /applications - Apply to a job
+app.post('/applications', verifyJWT, verifyRole('seeker'), asyncHandler(async (req, res) => {
+  const { jobId, fullName, email, phone, expectedSalary, portfolio, coverLetter, cvImage } = req.body;
+
+  // Validate required fields
+  if (!jobId || !fullName || !email || !phone) {
+    return res.status(400).json({ error: 'Missing required fields: jobId, fullName, email, phone', code: 'MISSING_FIELDS' });
+  }
+
+  const jobObjectId = toObjectId(jobId);
+  if (!jobObjectId) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
+
+  // Check if job exists and is approved
+  const job = await db.collection(jobsCol).findOne({ _id: jobObjectId, status: 'approved' });
+  if (!job) return res.status(404).json({ error: 'Job not found or not accepting applications', code: 'NOT_FOUND' });
+
+  // Check if already applied
+  const existing = await db.collection(applicationsCol).findOne({ jobId: jobObjectId, seekerId: req.user._id });
+  if (existing) return res.status(409).json({ error: 'You have already applied to this job', code: 'ALREADY_APPLIED' });
+
+  // Check monthly limit
+  const effectivePlan = getEffectivePlan(req.user);
+  const limit = getLimit('seeker', effectivePlan);
+  const monthStart = startOfMonth();
+  const monthEnd = endOfMonth();
+
+  const used = await db.collection(applicationsCol).countDocuments({
+    seekerId: req.user._id,
+    createdAt: { $gte: monthStart, $lte: monthEnd }
+  });
+
+  if (used >= limit) {
+    return res.status(403).json({ error: 'Monthly application limit reached', code: 'LIMIT_REACHED', used, limit, plan: effectivePlan });
+  }
+
+  // Validate CV image if provided
+  if (cvImage) {
+    if (typeof cvImage !== 'string' || !cvImage.startsWith('data:')) {
+      return res.status(400).json({ error: 'CV image must be a base64 data URI', code: 'INVALID_CV_IMAGE' });
+    }
+    // Check file size (roughly: base64 length * 0.75)
+    const sizeInBytes = Math.floor(cvImage.length * 0.75);
+    if (sizeInBytes > 2 * 1024 * 1024) {
+      return res.status(413).json({ error: 'CV image exceeds 2MB limit', code: 'CV_TOO_LARGE' });
+    }
+    // Check mime type
+    const mimeMatch = cvImage.match(/^data:([^;]+);base64,/);
+    if (!mimeMatch || !['image/jpeg', 'image/png', 'image/webp'].includes(mimeMatch[1])) {
+      return res.status(400).json({ error: 'CV image must be JPG, PNG, or WEBP', code: 'INVALID_CV_TYPE' });
+    }
+  }
+
+  const application = {
+    jobId: jobObjectId,
+    seekerId: req.user._id,
+    recruiterId: job.recruiterId,
+    fullName,
+    email,
+    phone,
+    expectedSalary: expectedSalary || null,
+    portfolio: portfolio || null,
+    coverLetter: coverLetter || null,
+    cvImage: cvImage || null,
+    status: 'applied',
+    createdAt: new Date(),
+    updatedAt: new Date()
+  };
+
+  await db.collection(applicationsCol).insertOne(application);
+
+  res.status(201).json({ success: true, message: 'Application submitted successfully', applicationId: application._id.toString() });
+}));
+
+// GET /seeker/applications - List own applications
+app.get('/seeker/applications', verifyJWT, verifyRole('seeker'), asyncHandler(async (req, res) => {
+  const { status, search, page = 1, limit = 10 } = req.query;
+
+  const pageNum = Math.max(1, parseInt(page));
+  const limitNum = Math.min(50, Math.max(1, parseInt(limit)));
+
+  const query = { seekerId: req.user._id };
+  if (status) query.status = status;
+
+  const { skip } = paginate(query, pageNum, limitNum);
+
+  const [items, total] = await Promise.all([
+    db.collection(applicationsCol).find(query).sort({ createdAt: -1 }).skip(skip).limit(limitNum).toArray(),
+    db.collection(applicationsCol).countDocuments(query)
+  ]);
+
+  // Get job info for each application
+  const jobIds = [...new Set(items.map(a => a.jobId.toString()))];
+  const jobs = await db.collection(jobsCol).find({ _id: { $in: jobIds.map(id => toObjectId(id)) } }).project({ title: 1, company: 1, type: 1, location: 1, isRemote: 1, status: 1 }).toArray();
+  const jobMap = new Map(jobs.map(j => [j._id.toString(), { title: j.title, company: j.company, type: j.type, location: j.location, isRemote: j.isRemote, status: j.status }]));
+
+  res.json({
+    items: items.map(app => ({
+      ...app,
+      id: app._id.toString(),
+      jobId: app.jobId.toString(),
+      seekerId: app.seekerId.toString(),
+      recruiterId: app.recruiterId.toString(),
+      job: jobMap.get(app.jobId.toString())
+    })),
+    total,
+    page: pageNum,
+    pages: Math.ceil(total / limitNum)
+  });
+}));
+
+// GET /seeker/stats - Dashboard stats
+app.get('/seeker/stats', verifyJWT, verifyRole('seeker'), asyncHandler(async (req, res) => {
+  const userId = req.user._id;
+
+  const [savedJobs, totalApplications, interviewing, offered, rejected] = await Promise.all([
+    db.collection(savedJobsCol).countDocuments({ seekerId: userId }),
+    db.collection(applicationsCol).countDocuments({ seekerId: userId }),
+    db.collection(applicationsCol).countDocuments({ seekerId: userId, status: 'interviewing' }),
+    db.collection(applicationsCol).countDocuments({ seekerId: userId, status: 'offered' }),
+    db.collection(applicationsCol).countDocuments({ seekerId: userId, status: 'rejected' })
+  ]);
+
+  const successRate = totalApplications > 0 ? Math.round((offered / totalApplications) * 100) : 0;
+
+  res.json({
+    savedJobs,
+    totalApplications,
+    interviewing,
+    offered,
+    rejected,
+    successRate
+  });
+}));
+
+// GET /seeker/usage - Current month usage
+app.get('/seeker/usage', verifyJWT, verifyRole('seeker'), asyncHandler(async (req, res) => {
+  const effectivePlan = getEffectivePlan(req.user);
+  const limit = getLimit('seeker', effectivePlan);
+  const monthStart = startOfMonth();
+  const monthEnd = endOfMonth();
+
+  const used = await db.collection(applicationsCol).countDocuments({
+    seekerId: req.user._id,
+    createdAt: { $gte: monthStart, $lte: monthEnd }
+  });
+
+  res.json({ used, limit, plan: effectivePlan, resetsAt: monthEnd });
+}));
+
+// GET /seeker/activity - Recent activity
+app.get('/seeker/activity', verifyJWT, verifyRole('seeker'), asyncHandler(async (req, res) => {
+  const { limit = 10 } = req.query;
+  const limitNum = Math.min(50, Math.max(1, parseInt(limit)));
+
+  // Get recent applications with status changes
+  const applications = await db.collection(applicationsCol)
+    .find({ seekerId: req.user._id })
+    .sort({ updatedAt: -1 })
+    .limit(limitNum)
+    .toArray();
+
+  // Get job info
+  const jobIds = [...new Set(applications.map(a => a.jobId.toString()))];
+  const jobs = await db.collection(jobsCol).find({ _id: { $in: jobIds.map(id => toObjectId(id)) } }).project({ title: 1, company: 1 }).toArray();
+  const jobMap = new Map(jobs.map(j => [j._id.toString(), { title: j.title, company: j.company }]));
+
+  const statusLabels = {
+    applied: 'Applied',
+    reviewing: 'Under Review',
+    interviewing: 'Interview Scheduled',
+    offered: 'Offer Received',
+    rejected: 'Rejected'
+  };
+
+  const activity = applications.map(app => ({
+    id: app._id.toString(),
+    jobId: app.jobId.toString(),
+    jobTitle: jobMap.get(app.jobId.toString())?.title || 'Unknown',
+    companyName: jobMap.get(app.jobId.toString())?.company?.name || 'Unknown',
+    status: app.status,
+    statusLabel: statusLabels[app.status] || app.status,
+    createdAt: app.createdAt,
+    updatedAt: app.updatedAt
+  }));
+
+  res.json({ activity });
+}));
+
+// Saved Jobs
+// GET /seeker/saved-jobs
+app.get('/seeker/saved-jobs', verifyJWT, verifyRole('seeker'), asyncHandler(async (req, res) => {
+  const { filter = 'all' } = req.query;
+
+  const query = { seekerId: req.user._id };
+  let sort = { createdAt: -1 };
+  if (filter === 'recent') sort = { createdAt: -1 };
+  else if (filter === 'oldest') sort = { createdAt: 1 };
+
+  const saved = await db.collection(savedJobsCol).find(query).sort(sort).toArray();
+
+  const jobIds = [...new Set(saved.map(s => s.jobId.toString()))];
+  const jobs = await db.collection(jobsCol).find({ _id: { $in: jobIds.map(id => toObjectId(id)) } }).toArray();
+  const jobMap = new Map(jobs.map(j => [j._id.toString(), j]));
+
+  const closingSoon = jobs.filter(j => j.deadline && new Date(j.deadline) > new Date() && new Date(j.deadline) < new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)).length;
+
+  res.json({
+    items: saved.map(s => {
+      const job = jobMap.get(s.jobId.toString());
+      return {
+        ...s,
+        id: s._id.toString(),
+        jobId: s.jobId.toString(),
+        seekerId: s.seekerId.toString(),
+        job: job ? {
+          ...job,
+          id: job._id.toString(),
+          recruiterId: job.recruiterId.toString()
+        } : null,
+        savedAt: s.createdAt
+      };
+    }).filter(s => s.job !== null),
+    total: saved.length,
+    closingSoon
+  });
+}));
+
+// POST /seeker/saved-jobs/:jobId - Save a job
+app.post('/seeker/saved-jobs/:jobId', verifyJWT, verifyRole('seeker'), asyncHandler(async (req, res) => {
+  const jobObjectId = toObjectId(req.params.jobId);
+  if (!jobObjectId) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
+
+  const job = await db.collection(jobsCol).findOne({ _id: jobObjectId });
+  if (!job) return res.status(404).json({ error: 'Job not found', code: 'NOT_FOUND' });
+
+  try {
+    await db.collection(savedJobsCol).insertOne({
+      seekerId: req.user._id,
+      jobId: jobObjectId,
+      createdAt: new Date()
+    });
+    res.status(201).json({ success: true, message: 'Job saved' });
+  } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({ error: 'Job already saved', code: 'ALREADY_SAVED' });
+    }
+    throw error;
+  }
+}));
+
+// DELETE /seeker/saved-jobs/:jobId - Remove saved job
+app.delete('/seeker/saved-jobs/:jobId', verifyJWT, verifyRole('seeker'), asyncHandler(async (req, res) => {
+  const jobObjectId = toObjectId(req.params.jobId);
+  if (!jobObjectId) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
+
+  const result = await db.collection(savedJobsCol).deleteOne({ seekerId: req.user._id, jobId: jobObjectId });
+  if (result.deletedCount === 0) return res.status(404).json({ error: 'Saved job not found', code: 'NOT_FOUND' });
+
+  res.json({ success: true, message: 'Job removed from saved' });
+}));
+
+// PATCH /seeker/settings - Update profile and resume
+app.patch('/seeker/settings', verifyJWT, verifyRole('seeker'), asyncHandler(async (req, res) => {
+  const { name, phone, headline, location, skills, resumeImage } = req.body;
+
+  const updateData = { updatedAt: new Date() };
+  if (name !== undefined) updateData.name = name;
+  if (phone !== undefined) updateData.phone = phone;
+  if (headline !== undefined) updateData.headline = headline;
+  if (location !== undefined) updateData.location = location;
+  if (skills !== undefined) {
+    if (!Array.isArray(skills)) return res.status(400).json({ error: 'Skills must be an array', code: 'INVALID_SKILLS' });
+    updateData.skills = skills.slice(0, 20); // Limit skills
+  }
+  if (resumeImage !== undefined) {
+    if (resumeImage === null) {
+      updateData.resumeImage = null;
+    } else if (typeof resumeImage === 'string' && resumeImage.startsWith('data:')) {
+      const sizeInBytes = Math.floor(resumeImage.length * 0.75);
+      if (sizeInBytes > 2 * 1024 * 1024) {
+        return res.status(413).json({ error: 'Resume image exceeds 2MB limit', code: 'RESUME_TOO_LARGE' });
+      }
+      const mimeMatch = resumeImage.match(/^data:([^;]+);base64,/);
+      if (!mimeMatch || !['image/jpeg', 'image/png', 'image/webp'].includes(mimeMatch[1])) {
+        return res.status(400).json({ error: 'Resume image must be JPG, PNG, or WEBP', code: 'INVALID_RESUME_TYPE' });
+      }
+      updateData.resumeImage = resumeImage;
+    } else {
+      return res.status(400).json({ error: 'Invalid resume image format', code: 'INVALID_RESUME_FORMAT' });
+    }
+  }
+
+  await db.collection(usersCol).updateOne({ _id: req.user._id }, { $set: updateData });
+
+  res.json({ success: true, message: 'Profile updated' });
+}));
 
 // ===== 8. ADMIN ROUTES =====
 // Will be registered in startServer() after middleware
