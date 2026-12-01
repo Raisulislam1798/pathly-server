@@ -317,10 +317,7 @@ const verifyJWT = asyncHandler(async (req, res, next) => {
   // First try JWT verification
   let userId = null;
   try {
-    const { payload } = await jwtVerify(token, JWKS, {
-      issuer: BETTER_AUTH_URL,
-      audience: BETTER_AUTH_URL
-    });
+    const { payload } = await jwtVerify(token, JWKS);
     userId = payload.sub;
   } catch (jwtError) {
     // JWT verification failed, try session token verification
