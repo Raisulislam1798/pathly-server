@@ -458,7 +458,226 @@ app.get('/plans', (req, res) => {
 });
 
 // ===== 6. RECRUITER ROUTES =====
-// Will be implemented in Phase 5
+// POST /recruiter/jobs - Create a new job (pending)
+app.post('/recruiter/jobs', verifyJWT, verifyRole('recruiter'), asyncHandler(async (req, res) => {
+  const {
+    title, category, type, location, isRemote, salaryMin, salaryMax, currency,
+    experience, description, responsibilities, skills, benefits, deadline, company
+  } = req.body;
+
+  // Validate required fields
+  if (!title || !category || !type || !location || !experience || !description) {
+    return res.status(400).json({ error: 'Missing required fields', code: 'MISSING_FIELDS' });
+  }
+
+  // Validate enums
+  const validCategories = ['Design', 'Engineering', 'Product', 'Data', 'Marketing', 'Support'];
+  const validTypes = ['Full-time', 'Part-time', 'Contract', 'Internship'];
+  if (!validCategories.includes(category)) {
+    return res.status(400).json({ error: 'Invalid category', code: 'INVALID_CATEGORY' });
+  }
+  if (!validTypes.includes(type)) {
+    return res.status(400).json({ error: 'Invalid job type', code: 'INVALID_TYPE' });
+  }
+
+  // Validate salary
+  const min = parseInt(salaryMin);
+  const max = parseInt(salaryMax);
+  if (isNaN(min) || isNaN(max) || min > max) {
+    return res.status(400).json({ error: 'Invalid salary range', code: 'INVALID_SALARY' });
+  }
+
+  // Validate deadline
+  const deadlineDate = new Date(deadline);
+  if (isNaN(deadlineDate.getTime()) || deadlineDate <= new Date()) {
+    return res.status(400).json({ error: 'Invalid deadline', code: 'INVALID_DEADLINE' });
+  }
+
+  // Check monthly limit
+  const effectivePlan = getEffectivePlan(req.user);
+  const limit = getLimit('recruiter', effectivePlan);
+  const monthStart = startOfMonth();
+  const monthEnd = endOfMonth();
+  
+  const used = await db.collection(jobsCol).countDocuments({
+    recruiterId: req.user._id,
+    createdAt: { $gte: monthStart, $lte: monthEnd }
+  });
+
+  if (used >= limit) {
+    return res.status(403).json({
+      error: 'Monthly job posting limit reached',
+      code: 'LIMIT_REACHED',
+      data: { used, limit, plan: effectivePlan }
+    });
+  }
+
+  // Build job object
+  const newJob = {
+    title: title.trim(),
+    company: company || { name: req.user.companyName, industry: '', website: '', about: '', size: '' },
+    category,
+    type,
+    location: location.trim(),
+    isRemote: Boolean(isRemote),
+    salaryMin: min,
+    salaryMax: max,
+    currency: currency || 'USD',
+    experience: experience.trim(),
+    description: description.trim(),
+    responsibilities: Array.isArray(responsibilities) ? responsibilities.filter(r => r.trim()) : [],
+    skills: Array.isArray(skills) ? skills.filter(s => s.trim()) : [],
+    benefits: Array.isArray(benefits) ? benefits : [],
+    deadline: deadlineDate,
+    status: 'pending',
+    recruiterId: req.user._id,
+    createdAt: new Date(),
+    updatedAt: new Date()
+  };
+
+  const result = await db.collection(jobsCol).insertOne(newJob);
+  const job = await db.collection(jobsCol).findOne({ _id: result.insertedId });
+
+  res.status(201).json({
+    ...job,
+    id: job._id.toString(),
+    recruiterId: job.recruiterId.toString()
+  });
+}));
+
+// GET /recruiter/jobs - List own jobs with applicant counts
+app.get('/recruiter/jobs', verifyJWT, verifyRole('recruiter'), asyncHandler(async (req, res) => {
+  const { status, page = 1, limit = 10 } = req.query;
+  
+  const query = { recruiterId: req.user._id };
+  if (status) query.status = status;
+  
+  const pageNum = Math.max(1, parseInt(page));
+  const limitNum = Math.min(50, Math.max(1, parseInt(limit)));
+  const { skip } = paginate(query, pageNum, limitNum);
+  
+  const [items, total] = await Promise.all([
+    db.collection(jobsCol).find(query).sort({ createdAt: -1 }).skip(skip).limit(limitNum).toArray(),
+    db.collection(jobsCol).countDocuments(query)
+  ]);
+  
+  // Get applicant counts for each job
+  const jobIds = items.map(j => j._id);
+  const applicantCounts = await db.collection(applicationsCol).aggregate([
+    { $match: { jobId: { $in: jobIds } } },
+    { $group: { _id: '$jobId', count: { $sum: 1 } } }
+  ]).toArray();
+  
+  const countMap = new Map(applicantCounts.map(a => [a._id.toString(), a.count]));
+  
+  res.json({
+    items: items.map(job => ({
+      ...job,
+      id: job._id.toString(),
+      recruiterId: job.recruiterId.toString(),
+      applicantsCount: countMap.get(job._id.toString()) || 0
+    })),
+    total,
+    page: pageNum,
+    pages: Math.ceil(total / limitNum)
+  });
+}));
+
+// PATCH /recruiter/jobs/:id - Close or Reopen job
+app.patch('/recruiter/jobs/:id', verifyJWT, verifyRole('recruiter'), asyncHandler(async (req, res) => {
+  const objectId = toObjectId(req.params.id);
+  if (!objectId) return res.status(400).json({ error: 'Invalid job ID', code: 'INVALID_ID' });
+  
+  const { action } = req.body;
+  if (!['close', 'reopen'].includes(action)) {
+    return res.status(400).json({ error: 'Invalid action. Must be "close" or "reopen"', code: 'INVALID_ACTION' });
+  }
+  
+  const job = await db.collection(jobsCol).findOne({ _id: objectId, recruiterId: req.user._id });
+  if (!job) return res.status(404).json({ error: 'Job not found', code: 'NOT_FOUND' });
+  
+  if (action === 'close') {
+    if (job.status !== 'approved') {
+      return res.status(409).json({ error: 'Only approved jobs can be closed', code: 'INVALID_STATUS_TRANSITION' });
+    }
+    await db.collection(jobsCol).updateOne(
+      { _id: objectId },
+      { $set: { status: 'closed', updatedAt: new Date() } }
+    );
+  } else if (action === 'reopen') {
+    if (job.status !== 'closed') {
+      return res.status(409).json({ error: 'Only closed jobs can be reopened', code: 'INVALID_STATUS_TRANSITION' });
+    }
+    await db.collection(jobsCol).updateOne(
+      { _id: objectId },
+      { $set: { status: 'approved', updatedAt: new Date() } }
+    );
+  }
+  
+  const updatedJob = await db.collection(jobsCol).findOne({ _id: objectId });
+  res.json({
+    ...updatedJob,
+    id: updatedJob._id.toString(),
+    recruiterId: updatedJob.recruiterId.toString()
+  });
+}));
+
+// GET /recruiter/stats - Dashboard stats
+app.get('/recruiter/stats', verifyJWT, verifyRole('recruiter'), asyncHandler(async (req, res) => {
+  const userId = req.user._id;
+  
+  const [totalPosts, totalApplicants, activeJobs, closedJobs] = await Promise.all([
+    db.collection(jobsCol).countDocuments({ recruiterId: userId }),
+    db.collection(applicationsCol).countDocuments({ recruiterId: userId }),
+    db.collection(jobsCol).countDocuments({ recruiterId: userId, status: 'approved' }),
+    db.collection(jobsCol).countDocuments({ recruiterId: userId, status: 'closed' })
+  ]);
+  
+  // Recent applications (last 5)
+  const recentApplications = await db.collection(applicationsCol).aggregate([
+    { $match: { recruiterId: userId } },
+    { $sort: { createdAt: -1 } },
+    { $limit: 5 },
+    { $lookup: { from: 'jobs', localField: 'jobId', foreignField: '_id', as: 'job' } },
+    { $unwind: '$job' },
+    { $project: {
+      _id: 1,
+      jobId: 1,
+      seekerName: '$fullName',
+      seekerEmail: '$email',
+      jobTitle: '$job.title',
+      status: 1,
+      createdAt: 1
+    }}
+  ]).toArray();
+  
+  res.json({
+    totalPosts,
+    totalApplicants,
+    activeJobs,
+    closedJobs,
+    recentApplications: recentApplications.map(a => ({
+      ...a,
+      id: a._id.toString(),
+      jobId: a.jobId.toString()
+    }))
+  });
+}));
+
+// GET /recruiter/usage - Current month usage
+app.get('/recruiter/usage', verifyJWT, verifyRole('recruiter'), asyncHandler(async (req, res) => {
+  const effectivePlan = getEffectivePlan(req.user);
+  const limit = getLimit('recruiter', effectivePlan);
+  const monthStart = startOfMonth();
+  const monthEnd = endOfMonth();
+  
+  const used = await db.collection(jobsCol).countDocuments({
+    recruiterId: req.user._id,
+    createdAt: { $gte: monthStart, $lte: monthEnd }
+  });
+  
+  res.json({ used, limit, plan: effectivePlan, resetsAt: monthEnd });
+}));
 
 // ===== 7. JOB SEEKER ROUTES =====
 // Will be implemented in Phase 7
@@ -540,9 +759,16 @@ async function seedDatabase() {
   
   // Recruiters
   const alexId = await createUser('alex@techflow.com', 'Recruiter@123', 'Alex Morgan', 'recruiter', 'TechFlow Systems', 'pro', fifteenDaysLater);
+  await db.collection(usersCol).updateOne({ _id: new ObjectId(alexId) }, { $set: { role: 'recruiter' } });
+  
   const saraId = await createUser('sara@fingrid.com', 'Recruiter@123', 'Sara Khan', 'recruiter', 'FinGrid Solutions', 'basic', fifteenDaysLater);
+  await db.collection(usersCol).updateOne({ _id: new ObjectId(saraId) }, { $set: { role: 'recruiter' } });
+  
   const ninaId = await createUser('nina@cloudscale.ai', 'Recruiter@123', 'Nina Patel', 'recruiter', 'CloudScale AI', 'ultra', fifteenDaysLater);
+  await db.collection(usersCol).updateOne({ _id: new ObjectId(ninaId) }, { $set: { role: 'recruiter' } });
+  
   const davidId = await createUser('david@healthai.com', 'Recruiter@123', 'David Lee', 'recruiter', 'HealthAI Corp', 'free'); // Free, 2 jobs this month
+  await db.collection(usersCol).updateOne({ _id: new ObjectId(davidId) }, { $set: { role: 'recruiter' } });
   
   // Seekers
   const julianneId = await createUser('julianne@example.com', 'Seeker@123', 'Julianne Moore', 'seeker', null, 'pro', fifteenDaysLater);
