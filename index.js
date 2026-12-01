@@ -117,6 +117,12 @@ import { jwt } from 'better-auth/plugins';
 
 export const auth = betterAuth({
   database: mongodbAdapter(db),
+  advanced: {
+    defaultCookieAttributes: {
+      sameSite: "none",
+      secure: true,
+    },
+  },
   emailAndPassword: {
     enabled: true,
     minPasswordLength: 8
