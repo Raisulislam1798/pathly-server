@@ -2231,7 +2231,7 @@ async function startServer() {
   
   // Health route
   app.get('/', (req, res) => {
-    res.json('Pathly API running');
+    res.json({ status: 'ok', service: 'pathly-server' });
   });
 
   // GET /me - Current user with effective plan
