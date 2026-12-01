@@ -320,7 +320,13 @@ const verifyJWT = asyncHandler(async (req, res, next) => {
     const { payload } = await jwtVerify(token, JWKS);
     userId = payload.sub;
   } catch (jwtError) {
-    // JWT verification failed, try session token verification
+    // JWT verification failed, try Better Auth session
+    try {
+      const baSession = await auth.api.getSession({ headers: req.headers });
+      if (baSession?.user?.id) {
+        userId = baSession.user.id;
+      }
+    } catch (e) {}
   }
   
   // If JWT didn't work, try session token
