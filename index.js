@@ -2553,9 +2553,13 @@ app.delete('/admin/jobs/:id', verifyJWT, verifyRole('admin'), asyncHandler(async
     res.status(status).json({ error: message, code: err.code });
   });
 
-  const server = app.listen(PORT, () => {
-    console.log(`🚀 Server running on http://localhost:${PORT}`);
-  });
+  if (!process.env.VERCEL) {
+    const server = app.listen(PORT, () => {
+      console.log(`🚀 Server running on http://localhost:${PORT}`);
+    });
+  }
 }
 
 startServer();
+
+export default app;
